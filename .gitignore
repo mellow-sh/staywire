@@ -1,0 +1,12 @@
+build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+__pycache__/
+*.pyc
+.DS_Store
+bench/bin/
+*.tmp
+*.log
