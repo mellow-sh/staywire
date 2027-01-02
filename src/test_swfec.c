@@ -1,6 +1,14 @@
 /*
  * test_swfec.c - Unit & Fuzz Suite for deterministic Cauchy SW-FEC.
  */
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <time.h>
+#endif
+
 #include "swfec.h"
 #include "gf256.h"
 
@@ -8,6 +16,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint64_t bench_now_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    static int init = 0;
+    LARGE_INTEGER cnt;
+    if (!init) { QueryPerformanceFrequency(&freq); init = 1; }
+    QueryPerformanceCounter(&cnt);
+    return (uint64_t)(((double)cnt.QuadPart * 1000000.0) / (double)freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+#endif
+}
 
 static uint32_t g_rng = 0x12345678u;
 static uint32_t rnd32(void) {
@@ -238,9 +261,11 @@ static void test_resync_expiry_retire_and_owd_drift(const uint8_t psk[SWFEC_PSK_
     dec->small_b.max_seen_esi = 20u;
     dec->small_rows[0].used = 1u; dec->small_rows[0].fss = 15u; dec->small_rows[0].created_ms = 100u;
     dec->small_rows[1].used = 1u; dec->small_rows[1].fss = 12u; dec->small_rows[1].created_ms = 160u;
+    dec->small_b.active_rows = 2u;
     swfec_decoder_tick(dec, 190u);
     assert(dec->small_rows[0].used == 0u); /* older row expired */
     assert(dec->small_rows[1].used == 1u); /* younger row MUST survive! */
+    assert(dec->small_b.active_rows == 1u);
 
     /* Hard retirement of missing ESIs > 120 behind max_seen_esi */
     swfec_decoder_init(dec, 8u, 5000u, psk);
@@ -830,7 +855,434 @@ static void test_pre_publish_security_regressions(const uint8_t psk[SWFEC_PSK_LE
     free(cap);
 }
 
-int main(void) {
+static uint32_t count_used_rows_small(const swfec_decoder_t *dec) {
+    uint32_t c = 0u;
+    for (uint32_t i = 0; i < SWFEC_MAX_ROWS_SMALL; ++i) {
+        if (dec->small_rows[i].used) c++;
+    }
+    return c;
+}
+
+static uint32_t count_used_rows_large(const swfec_decoder_t *dec) {
+    uint32_t c = 0u;
+    for (uint32_t i = 0; i < SWFEC_MAX_ROWS_LARGE; ++i) {
+        if (dec->large_rows[i].used) c++;
+    }
+    return c;
+}
+
+static void test_fastpath_unit_cases(const uint8_t psk[SWFEC_PSK_LEN]) {
+    swfec_encoder_t *enc = (swfec_encoder_t *)calloc(1, sizeof(*enc));
+    swfec_decoder_t *dec = (swfec_decoder_t *)calloc(1, sizeof(*dec));
+    capture_t *cap = (capture_t *)calloc(1, sizeof(*cap));
+    assert(enc && dec && cap);
+
+    /* 1. In-order PKT_SOURCE continuity (200 small + 200 large) */
+    swfec_encoder_init(enc, SWFEC_MODE_2_1, 8u, psk);
+    swfec_encoder_set_session_id(enc, 1101u);
+    swfec_decoder_init(dec, 8u, 80u, psk);
+    uint8_t buf[1200];
+    swfec_out_pkt_t out[2];
+    for (int i = 0; i < 200; ++i) {
+        size_t sl = 60u + (size_t)(i % 150);
+        fill_pattern(buf, sl, (uint32_t)(1000 + i));
+        int n = swfec_encode_packet(enc, buf, sl, (uint64_t)(100 + i), out, 2);
+        assert(n >= 1);
+        cap->count = 0;
+        assert(swfec_decode_packet(dec, out[0].buf, out[0].len, (uint64_t)(100 + i), cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+        assert(cap->count == 1 && cap->len[0] == sl && memcmp(cap->data[0], buf, sl) == 0);
+        size_t ll = 400u + (size_t)((i * 7) % 700);
+        fill_pattern(buf, ll, (uint32_t)(2000 + i));
+        n = swfec_encode_packet(enc, buf, ll, (uint64_t)(100 + i), out, 2);
+        assert(n >= 1);
+        cap->count = 0;
+        assert(swfec_decode_packet(dec, out[0].buf, out[0].len, (uint64_t)(100 + i), cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+        assert(cap->count == 1 && cap->len[0] == ll && memcmp(cap->data[0], buf, ll) == 0);
+    }
+    assert(dec->fastpath_inorder_hits >= 398u);
+    assert(dec->small_b.active_rows == 0u && dec->large_b.active_rows == 0u);
+    assert(dec->small_b.win_base_esi == 79u && dec->large_b.win_base_esi == 79u);
+
+    /* 2. 1-hole PKT_REPAIR with active_rows == 0 and known symbol longer than lost symbol */
+    swfec_encoder_init(enc, SWFEC_MODE_1_1, 8u, psk);
+    swfec_encoder_set_session_id(enc, 1102u);
+    swfec_decoder_init(dec, 8u, 80u, psk);
+    memset(cap, 0, sizeof(*cap));
+    uint8_t s0[40], s1[200], l0[300], l1[1100];
+    fill_pattern(s0, sizeof(s0), 11u);
+    fill_pattern(s1, sizeof(s1), 12u);
+    fill_pattern(l0, sizeof(l0), 13u);
+    fill_pattern(l1, sizeof(l1), 14u);
+    assert(swfec_encode_packet(enc, s0, sizeof(s0), 100u, out, 2) == 2); /* drop s0 */
+    assert(swfec_encode_packet(enc, s1, sizeof(s1), 105u, out, 2) == 2);
+    assert(swfec_decode_packet(dec, out[0].buf, out[0].len, 105u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, out[1].buf, out[1].len, 107u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(has_payload(cap, s0, sizeof(s0)) && has_payload(cap, s1, sizeof(s1)));
+    assert(swfec_encode_packet(enc, l0, sizeof(l0), 110u, out, 2) == 2); /* drop l0 */
+    assert(swfec_encode_packet(enc, l1, sizeof(l1), 115u, out, 2) == 2);
+    assert(swfec_decode_packet(dec, out[0].buf, out[0].len, 115u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, out[1].buf, out[1].len, 117u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(has_payload(cap, l0, sizeof(l0)) && has_payload(cap, l1, sizeof(l1)));
+    assert(dec->fastpath_1hole_hits >= 2u);
+    assert(dec->small_b.active_rows == 0u && dec->large_b.active_rows == 0u);
+
+    /* 3. 1-hole PKT_REPAIR with active_rows > 0 disjoint */
+    swfec_encoder_init(enc, SWFEC_MODE_1_1, 4u, psk);
+    swfec_encoder_set_session_id(enc, 1103u);
+    swfec_decoder_init(dec, 4u, 200u, psk);
+    memset(cap, 0, sizeof(*cap));
+    uint8_t pk[8][120];
+    swfec_out_pkt_t pk_out[8][2];
+    for (int i = 0; i < 8; ++i) {
+        fill_pattern(pk[i], 120u, (uint32_t)(300 + i));
+        assert(swfec_encode_packet(enc, pk[i], 120u, (uint64_t)(1000 + i * 5), pk_out[i], 2) == 2);
+    }
+    /* Inject 2-hole repair covering {0,1} (active_rows == 1) */
+    assert(swfec_decode_packet(dec, pk_out[1][1].buf, pk_out[1][1].len, 1005u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(dec->small_b.active_rows == 1u);
+    /* Deliver {2,3,4,6} (skip 5) and repair for 6 covering {3,4,5,6} (disjoint from {0,1}) */
+    assert(swfec_decode_packet(dec, pk_out[2][0].buf, pk_out[2][0].len, 1010u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, pk_out[3][0].buf, pk_out[3][0].len, 1015u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, pk_out[4][0].buf, pk_out[4][0].len, 1020u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, pk_out[6][0].buf, pk_out[6][0].len, 1030u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    uint64_t h1_before = dec->fastpath_1hole_hits;
+    assert(swfec_decode_packet(dec, pk_out[6][1].buf, pk_out[6][1].len, 1032u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(dec->fastpath_1hole_hits == h1_before + 1u);
+    assert(has_payload(cap, pk[5], 120u));
+    assert(dec->small_b.active_rows == 1u);
+
+    /* 4. 1-hole PKT_REPAIR with active_rows > 0 non-disjoint cascade */
+    swfec_encoder_init(enc, SWFEC_MODE_1_1, 2u, psk);
+    swfec_encoder_set_session_id(enc, 1104u);
+    swfec_decoder_init(dec, 2u, 200u, psk);
+    memset(cap, 0, sizeof(*cap));
+    for (int i = 0; i < 3; ++i) {
+        fill_pattern(pk[i], 120u, (uint32_t)(400 + i));
+        assert(swfec_encode_packet(enc, pk[i], 120u, (uint64_t)(2000 + i * 5), pk_out[i], 2) == 2);
+    }
+    /* Inject 2-hole repair {0,1} -> active_rows == 1 */
+    assert(swfec_decode_packet(dec, pk_out[1][1].buf, pk_out[1][1].len, 2005u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(dec->small_b.active_rows == 1u);
+    /* Deliver source 2, then repair {1,2} -> 1-hole recovers 1, cascades to recover 0 */
+    assert(swfec_decode_packet(dec, pk_out[2][0].buf, pk_out[2][0].len, 2010u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    h1_before = dec->fastpath_1hole_hits;
+    assert(swfec_decode_packet(dec, pk_out[2][1].buf, pk_out[2][1].len, 2012u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(dec->fastpath_1hole_hits == h1_before + 1u);
+    assert(has_payload(cap, pk[1], 120u) && has_payload(cap, pk[0], 120u));
+    assert(dec->small_b.active_rows == 0u);
+
+    /* 5. Unusable 1-hole repair (retired missing ESI < win_base_esi + 1 missing ESI >= win_base_esi) */
+    swfec_encoder_init(enc, SWFEC_MODE_1_1, 4u, psk);
+    swfec_encoder_set_session_id(enc, 1105u);
+    swfec_decoder_init(dec, 4u, 200u, psk);
+    memset(cap, 0, sizeof(*cap));
+    for (int i = 0; i < 4; ++i) {
+        fill_pattern(pk[i], 120u, (uint32_t)(500 + i));
+        assert(swfec_encode_packet(enc, pk[i], 120u, (uint64_t)(3000 + i * 5), pk_out[i], 2) == 2);
+    }
+    /* Advance win_base_esi past 0 via hard-retirement with source esi=121 (0 retired, 1 still missing) */
+    uint8_t dummy[120];
+    fill_pattern(dummy, sizeof(dummy), 599u);
+    swfec_out_pkt_t adv_out[2];
+    enc->small_b.next_esi = 121u;
+    assert(swfec_encode_packet(enc, dummy, sizeof(dummy), 3020u, adv_out, 2) == 2);
+    assert(swfec_decode_packet(dec, pk_out[2][0].buf, pk_out[2][0].len, 3010u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, pk_out[3][0].buf, pk_out[3][0].len, 3015u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(swfec_decode_packet(dec, adv_out[0].buf, adv_out[0].len, 3020u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(dec->small_b.win_base_esi == 1u);
+    uint64_t recov_before = dec->stats.recovered;
+    assert(swfec_decode_packet(dec, pk_out[3][1].buf, pk_out[3][1].len, 3022u, cap_cb, cap, NULL, 0, NULL, NULL) == 0);
+    assert(dec->stats.recovered == recov_before && !has_payload(cap, pk[1], 120u));
+    assert(dec->small_b.active_rows == 0u);
+
+    printf("[PASS] O(1) fast-path unit cases (in-order, 1-hole, disjoint, cascade, unusable retired)\n");
+    free(enc);
+    free(dec);
+    free(cap);
+}
+
+typedef struct wire_ev_s {
+    uint8_t  buf[SWFEC_MAX_WIRE];
+    size_t   len;
+    uint64_t now_ms;
+    uint64_t rx_us;
+} wire_ev_t;
+
+static void assert_bucket_eq(const swfec_dec_bucket_t *a, const swfec_dec_bucket_t *b, uint32_t actual_rows_a, uint32_t actual_rows_b) {
+    assert(a->started == b->started);
+    assert(a->win_base_esi == b->win_base_esi);
+    assert(a->max_seen_esi == b->max_seen_esi);
+    assert(a->deliv_started == b->deliv_started);
+    assert(a->deliv_max_esi == b->deliv_max_esi);
+    assert(memcmp(a->deliv_bits, b->deliv_bits, sizeof(a->deliv_bits)) == 0);
+    assert(a->raw_loss_cnt == b->raw_loss_cnt);
+    assert(a->active_rows == actual_rows_a);
+    assert(b->active_rows == actual_rows_b);
+    assert(a->active_rows == b->active_rows);
+}
+
+static void test_fastpath_differential_fuzz(const uint8_t psk[SWFEC_PSK_LEN]) {
+    swfec_encoder_t *enc = (swfec_encoder_t *)calloc(1, sizeof(*enc));
+    swfec_decoder_t *dec_fast = (swfec_decoder_t *)calloc(1, sizeof(*dec_fast));
+    swfec_decoder_t *dec_ref = (swfec_decoder_t *)calloc(1, sizeof(*dec_ref));
+    capture_t *cap_fast = (capture_t *)calloc(1, sizeof(*cap_fast));
+    capture_t *cap_ref = (capture_t *)calloc(1, sizeof(*cap_ref));
+    wire_ev_t *evs = (wire_ev_t *)calloc(160, sizeof(*evs));
+    assert(enc && dec_fast && dec_ref && cap_fast && cap_ref && evs);
+
+    const uint32_t win_choices[4] = {4u, 8u, 16u, 64u};
+    const swfec_mode_t mode_choices[4] = {SWFEC_MODE_PASSTHROUGH, SWFEC_MODE_2_1, SWFEC_MODE_1_1, SWFEC_MODE_ADAPTIVE};
+    const uint32_t loss_choices[4] = {0u, 5u, 15u, 30u};
+    uint64_t total_inorder = 0u;
+    uint64_t total_1hole = 0u;
+    uint8_t payload[1500];
+    swfec_out_pkt_t out[2];
+    uint8_t bbuf[SWFEC_HDR_SIZE + SWFEC_BEACON_EXT_SIZE];
+
+    for (int trial = 0; trial < 2000; ++trial) {
+        uint32_t w = win_choices[trial & 3];
+        swfec_mode_t mode = mode_choices[(trial >> 2) & 3];
+        uint32_t loss_pct = loss_choices[(trial >> 4) & 3];
+        int bucket_mix = (trial >> 6) % 3; /* 0=small, 1=large, 2=mixed */
+
+        swfec_encoder_init(enc, mode, w, psk);
+        swfec_encoder_set_session_id(enc, (uint32_t)(5000 + trial));
+        swfec_encoder_seed_rng(enc, (uint32_t)(trial * 2654435761u + 19u));
+        if (mode == SWFEC_MODE_ADAPTIVE) {
+            enc->small_b.level = (uint8_t)(1u + (rnd32() % 3u));
+            enc->large_b.level = (uint8_t)(1u + (rnd32() % 3u));
+        }
+        swfec_decoder_init(dec_fast, w, 80u, psk);
+        swfec_decoder_init(dec_ref, w, 80u, psk);
+        dec_fast->fastpath_disabled = 0u;
+        dec_ref->fastpath_disabled = 1u;
+
+        int nevs = 0;
+        int npkts = 30 + (int)(rnd32() % 21u);
+        uint64_t t_ms = 1000ULL;
+        int in_burst = 0;
+        uint32_t bseq = 0u;
+
+        for (int i = 0; i < npkts && nevs < 150; ++i) {
+            if ((rnd32() % 25u) == 0u) {
+                t_ms += 120ULL; /* idle gap */
+            } else {
+                t_ms += 2ULL + (rnd32() % 10u);
+            }
+            if ((rnd32() % 20u) == 0u) {
+                swfec_mode_t nm = mode_choices[rnd32() & 3u];
+                swfec_encoder_set_mode(enc, nm, w);
+                if (nm == SWFEC_MODE_ADAPTIVE) {
+                    enc->small_b.level = (uint8_t)(rnd32() % 4u);
+                    enc->large_b.level = (uint8_t)(rnd32() % 4u);
+                }
+            }
+            if ((rnd32() % 16u) == 0u && nevs < 150) {
+                size_t blen = swfec_encode_beacon_ext(enc, dec_ref, ++bseq, t_ms * 1000ULL, 1500u, t_ms, bbuf, sizeof(bbuf));
+                if (blen > 0u) {
+                    memcpy(evs[nevs].buf, bbuf, blen);
+                    evs[nevs].len = blen;
+                    evs[nevs].now_ms = t_ms;
+                    evs[nevs].rx_us = t_ms * 1000ULL + 1500ULL;
+                    nevs++;
+                }
+            }
+
+            size_t plen;
+            if ((rnd32() % 25u) == 0u) {
+                plen = 1377u + (rnd32() % 100u); /* oversize passthrough */
+            } else if (bucket_mix == 0) {
+                plen = 1u + (rnd32() % SWFEC_SMALL_MAX_PAYLOAD);
+            } else if (bucket_mix == 1) {
+                plen = 257u + (rnd32() % (SWFEC_MAX_CODED_PAYLOAD - 256u));
+            } else {
+                plen = (rnd32() & 1u) ? (1u + (rnd32() % SWFEC_SMALL_MAX_PAYLOAD))
+                                      : (257u + (rnd32() % (SWFEC_MAX_CODED_PAYLOAD - 256u)));
+            }
+            fill_pattern(payload, plen, (uint32_t)(trial * 101 + i));
+            int n = swfec_encode_packet(enc, payload, plen, t_ms, out, 2);
+            assert(n >= 1);
+            for (int k = 0; k < n && nevs < 150; ++k) {
+                int drop = 0;
+                if (in_burst > 0) {
+                    drop = 1;
+                    in_burst--;
+                } else if (loss_pct > 0u && (rnd32() % 100u) < loss_pct) {
+                    drop = 1;
+                    if ((rnd32() % 5u) == 0u) in_burst = 1 + (int)(rnd32() % 3u);
+                }
+                if (drop) continue;
+                uint64_t arr_ms = t_ms + (uint64_t)(k * (1 + (int)(rnd32() % 7u)));
+                memcpy(evs[nevs].buf, out[k].buf, out[k].len);
+                evs[nevs].len = out[k].len;
+                evs[nevs].now_ms = arr_ms;
+                evs[nevs].rx_us = arr_ms * 1000ULL;
+                nevs++;
+                /* Occasional duplicate source or repair */
+                if ((rnd32() % 20u) == 0u && nevs < 150) {
+                    evs[nevs] = evs[nevs - 1];
+                    evs[nevs].now_ms += (rnd32() % 4u);
+                    evs[nevs].rx_us = evs[nevs].now_ms * 1000ULL;
+                    nevs++;
+                }
+            }
+        }
+
+        /* Optional jitter reordering via bounded random swaps */
+        if ((trial % 3) != 0 && nevs > 2) {
+            for (int i = 0; i < nevs; ++i) {
+                if ((rnd32() % 6u) == 0u) {
+                    int j = i + 1 + (int)(rnd32() % 3u);
+                    if (j < nevs) {
+                        uint64_t ti = evs[i].now_ms;
+                        uint64_t tj = evs[j].now_ms;
+                        wire_ev_t tmp = evs[i];
+                        evs[i] = evs[j];
+                        evs[j] = tmp;
+                        evs[i].now_ms = ti;
+                        evs[j].now_ms = tj;
+                        evs[i].rx_us = ti * 1000ULL;
+                        evs[j].rx_us = tj * 1000ULL;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < nevs; ++i) {
+            memset(cap_fast, 0, sizeof(*cap_fast));
+            memset(cap_ref, 0, sizeof(*cap_ref));
+            int acc_fast = -1, acc_ref = -1;
+            int rc_fast = swfec_decode_packet(dec_fast, evs[i].buf, evs[i].len, evs[i].now_ms,
+                                              cap_cb, cap_fast, NULL, evs[i].rx_us, &acc_fast, NULL);
+            int rc_ref = swfec_decode_packet(dec_ref, evs[i].buf, evs[i].len, evs[i].now_ms,
+                                             cap_cb, cap_ref, NULL, evs[i].rx_us, &acc_ref, NULL);
+            assert(rc_fast == rc_ref);
+            assert(acc_fast == acc_ref);
+            assert(cap_fast->count == cap_ref->count);
+            for (int c = 0; c < cap_fast->count && c < 256; ++c) {
+                assert(cap_fast->len[c] == cap_ref->len[c]);
+                if (cap_fast->len[c] > 0u) {
+                    assert(memcmp(cap_fast->data[c], cap_ref->data[c], cap_fast->len[c]) == 0);
+                }
+            }
+            assert(memcmp(&dec_fast->stats, &dec_ref->stats, sizeof(swfec_stats_t)) == 0);
+            assert_bucket_eq(&dec_fast->small_b, &dec_ref->small_b, count_used_rows_small(dec_fast), count_used_rows_small(dec_ref));
+            assert_bucket_eq(&dec_fast->large_b, &dec_ref->large_b, count_used_rows_large(dec_fast), count_used_rows_large(dec_ref));
+
+            if ((i & 7) == 7) {
+                uint64_t tick_ms = evs[i].now_ms + ((i & 15) == 15 ? 90ULL : 10ULL);
+                swfec_decoder_tick(dec_fast, tick_ms);
+                swfec_decoder_tick(dec_ref, tick_ms);
+                assert(memcmp(&dec_fast->stats, &dec_ref->stats, sizeof(swfec_stats_t)) == 0);
+                assert_bucket_eq(&dec_fast->small_b, &dec_ref->small_b, count_used_rows_small(dec_fast), count_used_rows_small(dec_ref));
+                assert_bucket_eq(&dec_fast->large_b, &dec_ref->large_b, count_used_rows_large(dec_fast), count_used_rows_large(dec_ref));
+            }
+        }
+        total_inorder += dec_fast->fastpath_inorder_hits;
+        total_1hole += dec_fast->fastpath_1hole_hits;
+    }
+
+    assert(total_inorder > 10000u);
+    assert(total_1hole > 1000u);
+    printf("[PASS] Differential fuzz 2000 trials (fast==ref byte-for-byte, inorder_hits=%llu, 1hole_hits=%llu)\n",
+           (unsigned long long)total_inorder, (unsigned long long)total_1hole);
+    free(enc);
+    free(dec_fast);
+    free(dec_ref);
+    free(cap_fast);
+    free(cap_ref);
+    free(evs);
+}
+
+static volatile size_t g_bench_sink = 0u;
+static void bench_cb(const uint8_t *payload, size_t len, void *ctx) {
+    (void)ctx;
+    if (len > 0u) g_bench_sink += payload[0];
+}
+
+static void bench_fastpaths(const uint8_t psk[SWFEC_PSK_LEN], int iters_src, int iters_rep) {
+    swfec_encoder_t *enc = (swfec_encoder_t *)calloc(1, sizeof(*enc));
+    swfec_decoder_t *dec = (swfec_decoder_t *)calloc(1, sizeof(*dec));
+    assert(enc && dec);
+
+    const size_t sizes[2] = {120u, 1200u};
+    const int n_src = 256;
+    swfec_out_pkt_t *src_pkts = (swfec_out_pkt_t *)calloc((size_t)n_src, sizeof(*src_pkts));
+    swfec_out_pkt_t *rep_pkts = (swfec_out_pkt_t *)calloc((size_t)n_src, sizeof(*rep_pkts));
+    assert(src_pkts && rep_pkts);
+    uint8_t buf[1200];
+
+    for (int si = 0; si < 2; ++si) {
+        size_t sz = sizes[si];
+        swfec_encoder_init(enc, SWFEC_MODE_1_1, 8u, psk);
+        swfec_encoder_set_session_id(enc, (uint32_t)(8000 + si));
+        for (int i = 0; i < n_src; ++i) {
+            fill_pattern(buf, sz, (uint32_t)(i + si * 1000));
+            swfec_out_pkt_t tmp[2];
+            int n = swfec_encode_packet(enc, buf, sz, (uint64_t)(1000 + i), tmp, 2);
+            assert(n == 2);
+            src_pkts[i] = tmp[0];
+            rep_pkts[i] = tmp[1];
+        }
+
+        double src_ops[2] = {0.0, 0.0};
+        for (int fp = 0; fp < 2; ++fp) {
+            int disabled = (fp == 0) ? 1 : 0;
+            swfec_decoder_init(dec, 8u, 5000u, psk);
+            dec->fastpath_disabled = (uint8_t)disabled;
+            int done = 0;
+            uint64_t t0 = bench_now_us();
+            while (done < iters_src) {
+                swfec_decoder_reset_stream(dec, NULL);
+                dec->has_session = 0u;
+                dec->active_session_id = 0u;
+                dec->fastpath_disabled = (uint8_t)disabled;
+                for (int i = 0; i < n_src && done < iters_src; ++i, ++done) {
+                    (void)swfec_decode_packet(dec, src_pkts[i].buf, src_pkts[i].len, (uint64_t)(1000 + i),
+                                              bench_cb, NULL, NULL, 0, NULL, NULL);
+                }
+            }
+            uint64_t dt = bench_now_us() - t0;
+            if (dt == 0u) dt = 1u;
+            src_ops[fp] = ((double)iters_src * 1000000.0) / (double)dt;
+        }
+        printf("[BENCH] in-order PKT_SOURCE %zuB: ref=%.0f ops/s fast=%.0f ops/s speedup=%.2fx\n",
+               sz, src_ops[0], src_ops[1], src_ops[1] / src_ops[0]);
+
+        double rep_ops[2] = {0.0, 0.0};
+        for (int fp = 0; fp < 2; ++fp) {
+            int disabled = (fp == 0) ? 1 : 0;
+            uint64_t t0 = bench_now_us();
+            for (int it = 0; it < iters_rep; ++it) {
+                swfec_decoder_init(dec, 8u, 5000u, psk);
+                dec->fastpath_disabled = (uint8_t)disabled;
+                for (int i = 0; i < 7; ++i) {
+                    (void)swfec_decode_packet(dec, src_pkts[i].buf, src_pkts[i].len, (uint64_t)(1000 + i),
+                                              bench_cb, NULL, NULL, 0, NULL, NULL);
+                }
+                /* Leave index 7 missing; rep_pkts[7] covers [0..7] with 7 known -> 1-hole at 7 */
+                (void)swfec_decode_packet(dec, rep_pkts[7].buf, rep_pkts[7].len, 1008u,
+                                          bench_cb, NULL, NULL, 0, NULL, NULL);
+            }
+            uint64_t dt = bench_now_us() - t0;
+            if (dt == 0u) dt = 1u;
+            rep_ops[fp] = ((double)iters_rep * 1000000.0) / (double)dt;
+        }
+        printf("[BENCH] 1-hole PKT_REPAIR %zuB (W=8, incl. 7 src setup): ref=%.0f ops/s fast=%.0f ops/s speedup=%.2fx\n",
+               sz, rep_ops[0], rep_ops[1], rep_ops[1] / rep_ops[0]);
+    }
+
+    free(src_pkts);
+    free(rep_pkts);
+    free(enc);
+    free(dec);
+}
+
+int main(int argc, char **argv) {
+    int full_bench = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--bench") == 0) full_bench = 1;
+    }
     uint8_t psk[SWFEC_PSK_LEN];
     for (size_t i = 0; i < SWFEC_PSK_LEN; ++i) psk[i] = (uint8_t)(0xA0u + i);
     test_cauchy_mds_invertibility();
@@ -842,6 +1294,9 @@ int main(void) {
     test_beacon_compat_pure_fec_jitter_and_midstream(psk);
     test_security_and_replay_guards(psk);
     test_pre_publish_security_regressions(psk);
+    test_fastpath_unit_cases(psk);
+    test_fastpath_differential_fuzz(psk);
+    bench_fastpaths(psk, full_bench ? 200000 : 40000, full_bench ? 50000 : 10000);
     printf("ALL SWFEC TESTS PASSED (sizeof enc=%zu, dec=%zu)\n", sizeof(swfec_encoder_t), sizeof(swfec_decoder_t));
     return 0;
 }

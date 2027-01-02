@@ -160,6 +160,12 @@ sudo python3 bench/replay_trace.py \
 - **Shifted-holdout note:** Against 25 per-regime latency, loss, and overhead acceptance targets, `staywire_adaptive` passed `25/25` on the primary `100 Hz / 3.8 mbit` suite (`J=132.84`), and ranked `#1` (`J=131.86`, `23/25`) on a separate 20-seed `80 Hz / 3.2 mbit` holdout run, missing two tight targets by `+0.024%` `R2` loss (`0.274%` vs `0.25%`) and `+0.17 ms` `R2` p99 (`95.17 ms` vs `95.0 ms`). The `J=135.27` figure in [`bench/results/fairness_7001_results.json`](bench/results/fairness_7001_results.json) and the `J=131.86` figure come from two independent 20-seed holdout runs under Linux `tc netem` kernel PRNG variance.
 - **Outage limits:** Forward FEC recovers isolated drops and short micro-bursts. It cannot hide sustained `40-150+ ms` physical radio blackouts or upstream link outages; surviving those requires multi-path transport.
 
+## What's New in v0.2.0
+
+- **Windows UDP reset hardening:** `make_udp_socket()` disables both `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` via `WSAIoctl` (ignoring `WSAEINVAL` and `WSAEOPNOTSUPP`) and enables non-blocking mode. Receive loops treat `WSAECONNRESET` (`10054`) and `WSAENETRESET` (`10052`) as transient events so ICMP port-unreachable bursts never tear down sockets. Verified with `scripts/test_windows_live.py`.
+- **O(1) decoder fast-paths:** When `active_rows == 0` and an arriving `PKT_SOURCE` matches sequential continuity with no open holes, `swfec_decode_packet()` stores directly into the ring buffer and advances the delivered bitmap with 64-bit word shifts instead of touching RREF rows. When an arriving `PKT_REPAIR` has a single missing source symbol in its window, it XOR-cancels known symbols and multiplies by `gf256_inv` directly (cascading into active rows if present). Differential fuzzing in `src/test_swfec.c` confirms identical outputs, stats, and bucket state against full RREF across 2,000 randomized trials.
+- **Linux `recvmmsg` / `sendmmsg` batching:** On Linux, RX loops drain up to 32 packets per wakeup with `recvmmsg(..., MSG_DONTWAIT)`. Tick-local TX batches flush packets already due on the current event-loop tick via `sendmmsg` with zero added hold delay, native unequal packet lengths, no GSO, and automatic fallback to `recvfrom`/`sendto` on `ENOSYS` or `EAGAIN`.
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).

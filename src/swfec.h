@@ -174,6 +174,8 @@ typedef struct swfec_dec_bucket_s {
     uint64_t last_rx_ms;
     uint32_t ring_slots;
     uint32_t max_rows;
+    uint32_t active_rows;
+    uint32_t contig_next_esi;
     uint32_t slot_stride;
     uint32_t row_stride;
     uint16_t max_sym_len;
@@ -231,6 +233,9 @@ typedef struct swfec_decoder_s {
     swfec_small_row_t  small_rows[SWFEC_MAX_ROWS_SMALL];
     swfec_large_row_t  large_rows[SWFEC_MAX_ROWS_LARGE];
     swfec_stats_t      stats;
+    uint8_t            fastpath_disabled;
+    uint64_t           fastpath_inorder_hits;
+    uint64_t           fastpath_1hole_hits;
 } swfec_decoder_t;
 
 typedef struct swfec_out_pkt_s {

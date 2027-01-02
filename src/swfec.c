@@ -194,6 +194,51 @@ static void store_coded_sym(
     memcpy(slot_data_p(s, is_small), sym, sym_len);
 }
 
+static void store_source_payload(
+    void *ring,
+    uint32_t ring_slots,
+    uint32_t stride,
+    int is_small,
+    uint32_t esi,
+    const uint8_t *payload,
+    uint16_t payload_len,
+    uint64_t now_ms
+) {
+    uint8_t *s = slot_at(ring, stride, esi % ring_slots);
+    *slot_valid_p(s) = 1u;
+    *slot_esi_p(s, is_small) = esi;
+    *slot_len_p(s, is_small) = (uint16_t)(SWFEC_CODED_PREFIX + payload_len);
+    *slot_ts_p(s, is_small) = now_ms;
+    uint8_t *d = slot_data_p(s, is_small);
+    put_be16(d, payload_len);
+    if (payload_len > 0u) memcpy(d + SWFEC_CODED_PREFIX, payload, payload_len);
+}
+
+static void bucket_clear_row(swfec_dec_bucket_t *b, int is_small, uint32_t idx) {
+    uint8_t *r = row_at(b->rows, b->row_stride, idx);
+    uint8_t *used = row_used_p(r, is_small);
+    if (*used) {
+        *used = 0u;
+        if (b->active_rows > 0u) b->active_rows--;
+    }
+}
+
+static int bucket_any_row_has_esi(const swfec_dec_bucket_t *b, int is_small, uint32_t esi) {
+    if (b->active_rows == 0u) return 0;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0; i < b->max_rows; ++i) {
+        uint8_t *r = row_at(b->rows, b->row_stride, i);
+        if (!(*row_used_p(r, is_small))) continue;
+        uint32_t rfss = *row_fss_p(r, is_small);
+        if (esi >= rfss && (esi - rfss) < SWFEC_MAX_EQ_SPAN && row_coeff_p(r, is_small)[esi - rfss] != 0u) {
+            return 1;
+        }
+        seen++;
+        if (seen >= b->active_rows) break;
+    }
+    return 0;
+}
+
 static const uint8_t *find_coded_sym(
     const void *ring,
     uint32_t ring_slots,
@@ -441,6 +486,8 @@ void swfec_decoder_reset_stream(swfec_decoder_t *dec, owd_tracker_t *owd_opt) {
     dec->small_b.started = 0u;
     dec->small_b.win_base_esi = 0u;
     dec->small_b.max_seen_esi = 0u;
+    dec->small_b.active_rows = 0u;
+    dec->small_b.contig_next_esi = 0u;
     dec->small_b.deliv_started = 0u;
     dec->small_b.deliv_max_esi = 0u;
     dec->small_b.resync_streak = 0u;
@@ -452,6 +499,8 @@ void swfec_decoder_reset_stream(swfec_decoder_t *dec, owd_tracker_t *owd_opt) {
     dec->large_b.started = 0u;
     dec->large_b.win_base_esi = 0u;
     dec->large_b.max_seen_esi = 0u;
+    dec->large_b.active_rows = 0u;
+    dec->large_b.contig_next_esi = 0u;
     dec->large_b.deliv_started = 0u;
     dec->large_b.deliv_max_esi = 0u;
     dec->large_b.resync_streak = 0u;
@@ -583,16 +632,31 @@ static void bitmap_mark(uint8_t *started, uint32_t *max_v, uint64_t bits[4], uin
     if (v > *max_v) {
         uint32_t diff = v - *max_v;
         if (diff >= 256u) {
-            memset(bits, 0, 4u * sizeof(uint64_t));
+            bits[0] = 0ULL;
+            bits[1] = 0ULL;
+            bits[2] = 0ULL;
+            bits[3] = 0ULL;
+        } else if (diff == 1u) {
+            bits[3] = (bits[3] << 1u) | (bits[2] >> 63u);
+            bits[2] = (bits[2] << 1u) | (bits[1] >> 63u);
+            bits[1] = (bits[1] << 1u) | (bits[0] >> 63u);
+            bits[0] = (bits[0] << 1u) | 1ULL;
+            *max_v = v;
+            return;
         } else {
-            uint64_t nb_arr[4] = {0, 0, 0, 0};
-            for (uint32_t b = 0; b < 256u; ++b) {
-                if ((bits[b >> 6u] >> (b & 63u)) & 1ULL) {
-                    uint32_t nb = b + diff;
-                    if (nb < 256u) nb_arr[nb >> 6u] |= (1ULL << (nb & 63u));
+            uint32_t ws = diff >> 6u;
+            uint32_t bs = diff & 63u;
+            for (int w = 3; w >= 0; --w) {
+                uint32_t uw = (uint32_t)w;
+                if (uw < ws) {
+                    bits[uw] = 0ULL;
+                } else if (bs == 0u) {
+                    bits[uw] = bits[uw - ws];
+                } else {
+                    uint64_t lo = (uw > ws) ? (bits[uw - ws - 1u] >> (64u - bs)) : 0ULL;
+                    bits[uw] = (bits[uw - ws] << bs) | lo;
                 }
             }
-            memcpy(bits, nb_arr, 4u * sizeof(uint64_t));
         }
         *max_v = v;
         bits[0] |= 1ULL;
@@ -890,9 +954,27 @@ static void load_work_row(work_row_t *dst, const swfec_dec_bucket_t *b, int is_s
     if (dst->sym_len > 0u) memcpy(dst->data, row_data_p(r, is_small), dst->sym_len);
 }
 
+static void bucket_advance_contig(swfec_dec_bucket_t *b) {
+    if (!b->started) return;
+    if (b->contig_next_esi < b->win_base_esi) b->contig_next_esi = b->win_base_esi;
+    if (!b->deliv_started) return;
+    while (b->contig_next_esi <= b->deliv_max_esi &&
+           bitmap_is_set(b->deliv_started, b->deliv_max_esi, b->deliv_bits, b->contig_next_esi)) {
+        if (b->contig_next_esi == UINT32_MAX) break;
+        b->contig_next_esi++;
+    }
+}
+
 static void store_work_row(swfec_dec_bucket_t *b, int is_small, uint32_t idx, const work_row_t *src) {
     uint8_t *r = row_at(b->rows, b->row_stride, idx);
-    *row_used_p(r, is_small) = src->used;
+    uint8_t *used = row_used_p(r, is_small);
+    uint8_t prev = *used;
+    *used = src->used;
+    if (!prev && src->used) {
+        b->active_rows++;
+    } else if (prev && !src->used && b->active_rows > 0u) {
+        b->active_rows--;
+    }
     *row_fss_p(r, is_small) = src->fss;
     *row_len_p(r, is_small) = src->sym_len;
     *row_ts_p(r, is_small) = src->created_ms;
@@ -973,6 +1055,7 @@ static void retire_missing_up_to(swfec_dec_bucket_t *b, swfec_stats_t *stats, ui
     if (!b->started) {
         b->started = 1u;
         b->win_base_esi = new_base;
+        b->contig_next_esi = new_base;
         return;
     }
     if (new_base <= b->win_base_esi) return;
@@ -994,6 +1077,7 @@ static void retire_missing_up_to(swfec_dec_bucket_t *b, swfec_stats_t *stats, ui
         }
     }
     b->win_base_esi = new_base;
+    bucket_advance_contig(b);
 }
 
 static void tick_bucket(swfec_dec_bucket_t *b, int is_small, swfec_stats_t *stats, uint64_t expiry_ms, uint64_t now_ms) {
@@ -1011,19 +1095,21 @@ static void tick_bucket(swfec_dec_bucket_t *b, int is_small, swfec_stats_t *stat
      *    NEVER wipe younger active pivot rows! */
     uint32_t min_active_fss = UINT32_MAX;
     int any_active = 0;
-    for (uint32_t i = 0; i < b->max_rows; ++i) {
-        uint8_t *r = row_at(b->rows, b->row_stride, i);
-        if (!(*row_used_p(r, is_small))) continue;
-        uint32_t rfss = *row_fss_p(r, is_small);
-        uint64_t rts = *row_ts_p(r, is_small);
-        int expired = (now_ms > rts && (now_ms - rts) > expiry_ms);
-        int below_hard = (rfss < b->win_base_esi);
-        if (expired || below_hard) {
-            *row_used_p(r, is_small) = 0u;
-            continue;
+    if (b->active_rows > 0u) {
+        for (uint32_t i = 0; i < b->max_rows; ++i) {
+            uint8_t *r = row_at(b->rows, b->row_stride, i);
+            if (!(*row_used_p(r, is_small))) continue;
+            uint32_t rfss = *row_fss_p(r, is_small);
+            uint64_t rts = *row_ts_p(r, is_small);
+            int expired = (now_ms > rts && (now_ms - rts) > expiry_ms);
+            int below_hard = (rfss < b->win_base_esi);
+            if (expired || below_hard) {
+                bucket_clear_row(b, is_small, i);
+                continue;
+            }
+            any_active = 1;
+            if (rfss < min_active_fss) min_active_fss = rfss;
         }
-        any_active = 1;
-        if (rfss < min_active_fss) min_active_fss = rfss;
     }
 
     /* 3. Advance win_base_esi safely only up to min_active_fss (or hard_base / idle bucket expiry when no active rows remain). */
@@ -1077,6 +1163,7 @@ static int try_deliver_wrow(
     store_coded_sym(b->hist, b->ring_slots, b->slot_stride, is_small,
                     solved_esi, tmp, (uint16_t)(SWFEC_CODED_PREFIX + orig_len), now_ms);
     bitmap_mark(&b->deliv_started, &b->deliv_max_esi, b->deliv_bits, solved_esi);
+    bucket_advance_contig(b);
     stats->delivered++;
     stats->recovered++;
     if (deliver_cb) {
@@ -1134,11 +1221,11 @@ static void solve_rref_bucket(
                 wrow_eliminate_known(&r, kesi, kdata, klen, b->max_sym_len);
                 int nz = wrow_normalize_and_count(&r);
                 if (nz == 0) {
-                    *row_used_p(raw_r, is_small) = 0u;
+                    bucket_clear_row(b, is_small, i);
                     continue;
                 }
                 if (nz == 1) {
-                    *row_used_p(raw_r, is_small) = 0u;
+                    bucket_clear_row(b, is_small, i);
                     uint32_t solved_esi = 0u;
                     if (try_deliver_wrow(b, is_small, stats, &r, now_ms, deliver_cb, ctx, &solved_esi) && k_count < KQ_CAP) {
                         known_q[k_tail] = solved_esi;
@@ -1149,7 +1236,7 @@ static void solve_rref_bucket(
                 }
                 if (r.fss != old_fss) {
                     /* Preserve original creation timestamp so shifted rows still expire on schedule. */
-                    *row_used_p(raw_r, is_small) = 0u;
+                    bucket_clear_row(b, is_small, i);
                     if (r_count < RQ_CAP) {
                         row_q[r_tail] = r;
                         r_tail = (r_tail + 1u) % RQ_CAP;
@@ -1270,9 +1357,9 @@ static void solve_rref_bucket(
             }
             int q_nz = wrow_normalize_and_count(&q);
             if (q_nz == 0) {
-                *row_used_p(raw_q, is_small) = 0u;
+                bucket_clear_row(b, is_small, i);
             } else if (q_nz == 1) {
-                *row_used_p(raw_q, is_small) = 0u;
+                bucket_clear_row(b, is_small, i);
                 uint32_t solved_esi = 0u;
                 if (try_deliver_wrow(b, is_small, stats, &q, now_ms, deliver_cb, ctx, &solved_esi) && k_count < KQ_CAP) {
                     known_q[k_tail] = solved_esi;
@@ -1280,7 +1367,7 @@ static void solve_rref_bucket(
                     k_count++;
                 }
             } else if (q.fss != old_qfss) {
-                *row_used_p(raw_q, is_small) = 0u;
+                bucket_clear_row(b, is_small, i);
                 if (r_count < RQ_CAP) {
                     row_q[r_tail] = q;
                     r_tail = (r_tail + 1u) % RQ_CAP;
@@ -1297,6 +1384,8 @@ static void reset_single_bucket(swfec_dec_bucket_t *b, int is_small, void *hist,
     b->started = 1u;
     b->win_base_esi = esi;
     b->max_seen_esi = esi;
+    b->active_rows = 0u;
+    b->contig_next_esi = esi;
     b->deliv_started = 0u;
     b->deliv_max_esi = 0u;
     b->resync_streak = 0u;
@@ -1447,6 +1536,57 @@ int swfec_decode_packet(
             return -1;
         }
         uint32_t esi = h.u32_a;
+        /* O(1) in-order fast-path: no active RREF rows and sequential continuity with no holes. */
+        if (!dec->fastpath_disabled && b->started && b->active_rows == 0u && b->deliv_started &&
+            b->max_seen_esi < UINT32_MAX && b->contig_next_esi == b->max_seen_esi + 1u &&
+            b->deliv_max_esi == b->max_seen_esi && esi == b->max_seen_esi + 1u) {
+            b->resync_streak = 0u;
+            dec->last_peer_mode = h.mode;
+            dec->last_peer_w = clamp_w(h.u8_b);
+            dec->stats.rx_src++;
+            if (b->last_rx_ms > 0ULL && now_ms > b->last_rx_ms && (now_ms - b->last_rx_ms) > dec->expiry_ms) {
+                b->win_base_esi = esi;
+            }
+            b->max_seen_esi = esi;
+            if ((b->max_seen_esi - b->win_base_esi) > SWFEC_HARD_RETIRE_SPAN) {
+                b->win_base_esi = b->max_seen_esi - SWFEC_HARD_RETIRE_SPAN;
+            }
+            if (h.u8_c == 0u) {
+                if (!b->raw_started) b->raw_checked_esi = esi;
+                bitmap_mark(&b->raw_started, &b->raw_max_esi, b->raw_bits, esi);
+                uint32_t rg = (now_ms < b->reo_until_ms) ? 3u : 1u;
+                if (b->raw_max_esi + 1u >= rg) {
+                    uint32_t lim = b->raw_max_esi + 1u - rg;
+                    if (b->raw_checked_esi < b->win_base_esi) b->raw_checked_esi = b->win_base_esi;
+                    if (lim > b->raw_checked_esi && (lim - b->raw_checked_esi) > 64u) {
+                        uint32_t skip = (lim - b->raw_checked_esi) - 64u;
+                        b->raw_loss_cnt += skip;
+                        b->raw_checked_esi += skip;
+                    }
+                    while (b->raw_checked_esi < lim) {
+                        if (!bitmap_is_set(b->raw_started, b->raw_max_esi, b->raw_bits, b->raw_checked_esi)) {
+                            b->raw_loss_cnt++;
+                        }
+                        b->raw_checked_esi++;
+                    }
+                }
+            }
+            b->last_rx_ms = now_ms;
+            dec->last_rx_ms = now_ms;
+            if (accepted_out) *accepted_out = 1;
+            store_source_payload(b->hist, b->ring_slots, b->slot_stride, is_small,
+                                 esi, body, (uint16_t)h.body_len, now_ms);
+            b->deliv_bits[3] = (b->deliv_bits[3] << 1u) | (b->deliv_bits[2] >> 63u);
+            b->deliv_bits[2] = (b->deliv_bits[2] << 1u) | (b->deliv_bits[1] >> 63u);
+            b->deliv_bits[1] = (b->deliv_bits[1] << 1u) | (b->deliv_bits[0] >> 63u);
+            b->deliv_bits[0] = (b->deliv_bits[0] << 1u) | 1ULL;
+            b->deliv_max_esi = esi;
+            if (esi < UINT32_MAX) b->contig_next_esi = esi + 1u;
+            dec->stats.delivered++;
+            dec->fastpath_inorder_hits++;
+            if (deliver_cb) deliver_cb(body, h.body_len, ctx);
+            return 0;
+        }
         /* Authenticated same-session >4096 ESI resync (idle >=1.5s OR 3 consecutive MAC-valid packets). */
         if (b->started && esi > b->max_seen_esi && (esi - b->max_seen_esi) > SWFEC_MAX_ESI_JUMP) {
             int idle_ok = (dec->last_rx_ms > 0ULL && now_ms >= dec->last_rx_ms &&
@@ -1472,6 +1612,7 @@ int swfec_decode_packet(
             uint32_t init_w = clamp_w(h.u8_b);
             b->started = 1u;
             b->win_base_esi = (esi < init_w) ? 0u : esi;
+            b->contig_next_esi = b->win_base_esi;
             b->max_seen_esi = esi;
         } else if (esi > b->max_seen_esi) {
             b->max_seen_esi = esi;
@@ -1510,16 +1651,23 @@ int swfec_decode_packet(
         dec->last_rx_ms = now_ms;
         if (accepted_out) *accepted_out = 1;
 
-        uint8_t sym[SWFEC_LARGE_SLOT_BUF];
-        put_be16(sym, (uint16_t)h.body_len);
-        if (h.body_len > 0u) memcpy(sym + SWFEC_CODED_PREFIX, body, h.body_len);
-        store_coded_sym(b->hist, b->ring_slots, b->slot_stride, is_small,
-                        esi, sym, (uint16_t)(SWFEC_CODED_PREFIX + h.body_len), now_ms);
+        store_source_payload(b->hist, b->ring_slots, b->slot_stride, is_small,
+                             esi, body, (uint16_t)h.body_len, now_ms);
         bitmap_mark(&b->deliv_started, &b->deliv_max_esi, b->deliv_bits, esi);
+        bucket_advance_contig(b);
         dec->stats.delivered++;
         if (deliver_cb) deliver_cb(body, h.body_len, ctx);
-        solve_rref_bucket(b, is_small, &dec->stats, NULL, 1, esi, now_ms, deliver_cb, ctx);
-        tick_bucket(b, is_small, &dec->stats, dec->expiry_ms, now_ms);
+        if (dec->fastpath_disabled) {
+            solve_rref_bucket(b, is_small, &dec->stats, NULL, 1, esi, now_ms, deliver_cb, ctx);
+            tick_bucket(b, is_small, &dec->stats, dec->expiry_ms, now_ms);
+        } else if (b->active_rows > 0u) {
+            if (bucket_any_row_has_esi(b, is_small, esi)) {
+                solve_rref_bucket(b, is_small, &dec->stats, NULL, 1, esi, now_ms, deliver_cb, ctx);
+            }
+            if (b->active_rows > 0u) {
+                tick_bucket(b, is_small, &dec->stats, dec->expiry_ms, now_ms);
+            }
+        }
         return 0;
     }
 
@@ -1562,6 +1710,7 @@ int swfec_decode_packet(
         if (!b->started) {
             b->started = 1u;
             b->win_base_esi = fss;
+            b->contig_next_esi = fss;
             b->max_seen_esi = end_esi;
         } else if (end_esi > b->max_seen_esi) {
             b->max_seen_esi = end_esi;
@@ -1572,16 +1721,30 @@ int swfec_decode_packet(
         if (end_esi < b->win_base_esi) {
             return 0;
         }
-        int has_recoverable = 0;
+        const uint8_t *kptrs[SWFEC_MAX_W];
+        uint16_t klens[SWFEC_MAX_W];
+        uint32_t missing_cnt = 0u;
+        uint32_t missing_esi = 0u;
+        int unusable = 0;
         for (uint32_t k = 0; k < win_len; ++k) {
             uint32_t esi = fss + k;
-            if (esi >= b->win_base_esi &&
-                !bitmap_is_set(b->deliv_started, b->deliv_max_esi, b->deliv_bits, esi)) {
-                has_recoverable = 1;
-                break;
+            uint16_t klen = 0u;
+            const uint8_t *kdata = find_coded_sym(b->hist, b->ring_slots, b->slot_stride, is_small, esi, &klen);
+            if (kdata) {
+                kptrs[k] = kdata;
+                klens[k] = klen;
+            } else {
+                kptrs[k] = NULL;
+                klens[k] = 0u;
+                if (esi < b->win_base_esi || bitmap_is_set(b->deliv_started, b->deliv_max_esi, b->deliv_bits, esi)) {
+                    unusable = 1;
+                } else {
+                    missing_cnt++;
+                    missing_esi = esi;
+                }
             }
         }
-        if (!has_recoverable) {
+        if (missing_cnt == 0u) {
             return 0;
         }
         b->rep_seen_used[b->rep_seen_idx] = 1u;
@@ -1592,6 +1755,61 @@ int swfec_decode_packet(
         b->last_rx_ms = now_ms;
         dec->last_rx_ms = now_ms;
         if (accepted_out) *accepted_out = 1;
+
+        if (!dec->fastpath_disabled) {
+            if (unusable) {
+                if (b->active_rows > 0u) {
+                    tick_bucket(b, is_small, &dec->stats, dec->expiry_ms, now_ms);
+                }
+                return 0;
+            }
+            if (missing_cnt == 1u) {
+                uint8_t acc[SWFEC_LARGE_SLOT_BUF];
+                uint16_t acc_len = (uint16_t)h.body_len;
+                memcpy(acc, body, acc_len);
+                for (uint32_t k = 0; k < win_len; ++k) {
+                    uint32_t esi = fss + k;
+                    if (esi == missing_esi || !kptrs[k]) continue;
+                    uint16_t kl = klens[k];
+                    if (kl > b->max_sym_len) kl = b->max_sym_len;
+                    if (kl > acc_len) {
+                        memset(acc + acc_len, 0, (size_t)(kl - acc_len));
+                        acc_len = kl;
+                    }
+                    gf256_vec_fma(acc, kptrs[k], swfec_cauchy_coeff(repair_id, esi), kl);
+                }
+                int recovered = 0;
+                if (acc_len < SWFEC_CODED_PREFIX || acc_len > b->max_sym_len) {
+                    dec->stats.malformed++;
+                } else {
+                    uint8_t inv = gf256_inv(swfec_cauchy_coeff(repair_id, missing_esi));
+                    if (inv != 1u) gf256_vec_scale(acc, inv, acc_len);
+                    uint16_t orig_len = get_be16(acc);
+                    if (orig_len > max_pay || (uint32_t)SWFEC_CODED_PREFIX + orig_len > acc_len) {
+                        dec->stats.malformed++;
+                    } else {
+                        store_coded_sym(b->hist, b->ring_slots, b->slot_stride, is_small,
+                                        missing_esi, acc, (uint16_t)(SWFEC_CODED_PREFIX + orig_len), now_ms);
+                        bitmap_mark(&b->deliv_started, &b->deliv_max_esi, b->deliv_bits, missing_esi);
+                        bucket_advance_contig(b);
+                        dec->stats.delivered++;
+                        dec->stats.recovered++;
+                        dec->fastpath_1hole_hits++;
+                        recovered = 1;
+                        if (deliver_cb) deliver_cb(acc + SWFEC_CODED_PREFIX, orig_len, ctx);
+                    }
+                }
+                if (b->active_rows > 0u) {
+                    if (recovered && bucket_any_row_has_esi(b, is_small, missing_esi)) {
+                        solve_rref_bucket(b, is_small, &dec->stats, NULL, 1, missing_esi, now_ms, deliver_cb, ctx);
+                    }
+                    if (b->active_rows > 0u) {
+                        tick_bucket(b, is_small, &dec->stats, dec->expiry_ms, now_ms);
+                    }
+                }
+                return 0;
+            }
+        }
 
         work_row_t cand;
         memset(&cand, 0, sizeof(cand));

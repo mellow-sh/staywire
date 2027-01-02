@@ -22,9 +22,18 @@ typedef int socklen_compat_t;
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
+#ifndef SIO_UDP_NETRESET
+#define SIO_UDP_NETRESET _WSAIOW(IOC_VENDOR, 15)
+#endif
 static inline void sock_close(sock_t s) { closesocket(s); }
 #else
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/random.h>
@@ -53,6 +62,9 @@ static inline void sock_close(sock_t s) { close(s); }
 #define SERVER_RETIRED_SIDS_CAP  256u
 #define PEER_BEACON_IDLE_MS      15000ULL
 #define REPAIR_Q_CAP             64
+#define RX_BATCH_MAX             32
+#define RX_BUF_CAP               2048u
+#define TX_BATCH_MAX             32
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
@@ -216,18 +228,45 @@ static int load_psk_file(const char *path, uint8_t out[SWFEC_PSK_LEN]) {
     return rc;
 }
 
-static sock_t bind_udp(const struct sockaddr_in *addr, int buf_bytes, int set_ef_tos) {
+static sock_t make_udp_socket(void) {
     sock_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCK_VAL) return INVALID_SOCK_VAL;
-#ifndef _WIN32
+#ifdef _WIN32
+    BOOL off = FALSE;
+    DWORD br = 0;
+    if (WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &br, NULL, NULL) == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err != WSAEINVAL && err != WSAEOPNOTSUPP) {
+            sock_close(s);
+            return INVALID_SOCK_VAL;
+        }
+    }
+    br = 0;
+    if (WSAIoctl(s, SIO_UDP_NETRESET, &off, sizeof(off), NULL, 0, &br, NULL, NULL) == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err != WSAEINVAL && err != WSAEOPNOTSUPP) {
+            sock_close(s);
+            return INVALID_SOCK_VAL;
+        }
+    }
+    u_long nb = 1u;
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) {
+        sock_close(s);
+        return INVALID_SOCK_VAL;
+    }
+#else
     if (s >= FD_SETSIZE) {
         sock_close(s);
         return INVALID_SOCK_VAL;
     }
 #endif
+    return s;
+}
+
+static sock_t bind_udp(const struct sockaddr_in *addr, int buf_bytes, int set_ef_tos) {
+    sock_t s = make_udp_socket();
+    if (s == INVALID_SOCK_VAL) return INVALID_SOCK_VAL;
 #ifdef _WIN32
-    DWORD off = 0, br = 0;
-    WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &br, NULL, NULL);
     (void)set_ef_tos;
 #else
     if (set_ef_tos) {
@@ -260,6 +299,198 @@ static void send_udp(sock_t s, const uint8_t *buf, size_t len, const struct sock
     }
 #endif
 }
+
+typedef struct rx_batch_s {
+    uint8_t            buf[RX_BATCH_MAX][RX_BUF_CAP];
+    size_t             len[RX_BATCH_MAX];
+    struct sockaddr_in src[RX_BATCH_MAX];
+#ifdef __linux__
+    struct mmsghdr     msgs[RX_BATCH_MAX];
+    struct iovec       iov[RX_BATCH_MAX];
+#endif
+} rx_batch_t;
+
+#ifdef __linux__
+static int g_recvmmsg_enosys = 0;
+static int g_sendmmsg_enosys = 0;
+#endif
+
+static int recv_udp_batch(sock_t s, rx_batch_t *b, int max_pkts) {
+    if (s == INVALID_SOCK_VAL || !b || max_pkts <= 0) return 0;
+    if (max_pkts > RX_BATCH_MAX) max_pkts = RX_BATCH_MAX;
+#ifdef __linux__
+    if (!g_recvmmsg_enosys) {
+        for (int i = 0; i < max_pkts; ++i) {
+            b->iov[i].iov_base = b->buf[i];
+            b->iov[i].iov_len = RX_BUF_CAP - 1u;
+            b->msgs[i].msg_hdr.msg_name = &b->src[i];
+            b->msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(b->src[i]);
+            b->msgs[i].msg_hdr.msg_iov = &b->iov[i];
+            b->msgs[i].msg_hdr.msg_iovlen = 1;
+            b->msgs[i].msg_hdr.msg_control = NULL;
+            b->msgs[i].msg_hdr.msg_controllen = 0;
+            b->msgs[i].msg_hdr.msg_flags = 0;
+            b->msgs[i].msg_len = 0;
+        }
+        int r;
+        do {
+            r = recvmmsg(s, b->msgs, (unsigned int)max_pkts, MSG_DONTWAIT, NULL);
+        } while (r < 0 && errno == EINTR);
+        if (r > 0) {
+            for (int i = 0; i < r; ++i) {
+                if ((b->msgs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0 ||
+                    b->msgs[i].msg_len == 0u ||
+                    (size_t)b->msgs[i].msg_hdr.msg_namelen < sizeof(struct sockaddr_in)) {
+                    b->len[i] = 0u;
+                } else {
+                    b->len[i] = (size_t)b->msgs[i].msg_len;
+                }
+            }
+            return r;
+        }
+        if (r == 0 || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (errno != ENOSYS) return 0;
+        g_recvmmsg_enosys = 1;
+    }
+    int out = 0;
+    for (int iter = 0; iter < max_pkts; ++iter) {
+        socklen_compat_t sl = (socklen_compat_t)sizeof(b->src[out]);
+        ssize_t n = recvfrom(s, b->buf[out], RX_BUF_CAP - 1u, MSG_DONTWAIT,
+                             (struct sockaddr *)&b->src[out], &sl);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n > 0) {
+            b->len[out] = (size_t)n;
+            out++;
+        }
+    }
+    return out;
+#elif defined(_WIN32)
+    int out = 0;
+    for (int iter = 0; iter < max_pkts; ++iter) {
+        socklen_compat_t sl = (socklen_compat_t)sizeof(b->src[out]);
+        int n = recvfrom(s, (char *)b->buf[out], (int)(RX_BUF_CAP - 1u), 0,
+                         (struct sockaddr *)&b->src[out], &sl);
+        if (n == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAECONNRESET || err == WSAENETRESET || err == WSAEMSGSIZE) {
+                continue;
+            }
+            if (err == WSAEWOULDBLOCK || err == WSAEINTR) {
+                break;
+            }
+            break;
+        }
+        if (n > 0) {
+            b->len[out] = (size_t)n;
+            out++;
+        }
+    }
+    return out;
+#else
+    int out = 0;
+    for (int iter = 0; iter < max_pkts; ++iter) {
+        socklen_compat_t sl = (socklen_compat_t)sizeof(b->src[out]);
+        ssize_t n = recvfrom(s, b->buf[out], RX_BUF_CAP - 1u, MSG_DONTWAIT,
+                             (struct sockaddr *)&b->src[out], &sl);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n > 0) {
+            b->len[out] = (size_t)n;
+            out++;
+        }
+    }
+    return out;
+#endif
+}
+
+typedef struct tx_batch_s {
+#ifdef __linux__
+    sock_t             sock;
+    int                count;
+    uint8_t            buf[TX_BATCH_MAX][SWFEC_MAX_WIRE];
+    size_t             len[TX_BATCH_MAX];
+    struct sockaddr_in dst[TX_BATCH_MAX];
+    uint64_t          *err_cnt[TX_BATCH_MAX];
+    struct mmsghdr     msgs[TX_BATCH_MAX];
+    struct iovec       iov[TX_BATCH_MAX];
+#else
+    int                unused;
+#endif
+} tx_batch_t;
+
+#ifdef __linux__
+static void tx_batch_flush(tx_batch_t *txb) {
+    if (!txb || txb->count <= 0) return;
+    sock_t s = txb->sock;
+    int total = txb->count;
+    int idx = 0;
+    if (s != INVALID_SOCK_VAL && !g_sendmmsg_enosys) {
+        for (int i = 0; i < total; ++i) {
+            txb->iov[i].iov_base = txb->buf[i];
+            txb->iov[i].iov_len = txb->len[i];
+            memset(&txb->msgs[i], 0, sizeof(txb->msgs[i]));
+            txb->msgs[i].msg_hdr.msg_name = &txb->dst[i];
+            txb->msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(txb->dst[i]);
+            txb->msgs[i].msg_hdr.msg_iov = &txb->iov[i];
+            txb->msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        while (idx < total) {
+            int r;
+            do {
+                r = sendmmsg(s, &txb->msgs[idx], (unsigned int)(total - idx), MSG_DONTWAIT);
+            } while (r < 0 && errno == EINTR);
+            if (r > 0) {
+                idx += r;
+            } else if (r == 0) {
+                break;
+            } else if (errno == ENOSYS) {
+                g_sendmmsg_enosys = 1;
+                break;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                if (txb->err_cnt[idx]) (*txb->err_cnt[idx])++;
+                idx++;
+            }
+        }
+    }
+    for (; idx < total; ++idx) {
+        send_udp(s, txb->buf[idx], txb->len[idx], &txb->dst[idx], txb->err_cnt[idx]);
+    }
+    txb->count = 0;
+    txb->sock = INVALID_SOCK_VAL;
+}
+
+static void tx_batch_push(tx_batch_t *txb, sock_t s, const uint8_t *buf, size_t len, const struct sockaddr_in *dst, uint64_t *err_cnt) {
+    if (s == INVALID_SOCK_VAL || !dst || len == 0u) return;
+    if (!txb || len > SWFEC_MAX_WIRE) {
+        if (txb) tx_batch_flush(txb);
+        send_udp(s, buf, len, dst, err_cnt);
+        return;
+    }
+    if (txb->count > 0 && (txb->sock != s || txb->count >= TX_BATCH_MAX)) {
+        tx_batch_flush(txb);
+    }
+    int idx = txb->count;
+    memcpy(txb->buf[idx], buf, len);
+    txb->len[idx] = len;
+    txb->dst[idx] = *dst;
+    txb->err_cnt[idx] = err_cnt;
+    txb->sock = s;
+    txb->count = idx + 1;
+}
+#else
+static inline void tx_batch_flush(tx_batch_t *txb) { (void)txb; }
+static inline void tx_batch_push(tx_batch_t *txb, sock_t s, const uint8_t *buf, size_t len, const struct sockaddr_in *dst, uint64_t *err_cnt) {
+    (void)txb;
+    send_udp(s, buf, len, dst, err_cnt);
+}
+#endif
 
 /* Non-blocking staggered repair pacing queue (PKT_SOURCE sends at 0 ms; ONLY PKT_REPAIR queued). */
 typedef struct repair_item_s {
@@ -304,17 +535,18 @@ static void repair_q_clear_owner(const uint64_t *err_cnt) {
     }
 }
 
-static uint64_t repair_q_drain(sock_t s, uint64_t now_u) {
+static uint64_t repair_q_drain(sock_t s, tx_batch_t *txb, uint64_t now_u) {
     uint64_t next_due = UINT64_MAX;
     for (int i = 0; i < REPAIR_Q_CAP; ++i) {
         if (!g_repair_q[i].used) continue;
         if (g_repair_q[i].send_at_us <= now_u) {
-            send_udp(s, g_repair_q[i].buf, g_repair_q[i].len, &g_repair_q[i].dst, g_repair_q[i].err_cnt);
+            tx_batch_push(txb, s, g_repair_q[i].buf, g_repair_q[i].len, &g_repair_q[i].dst, g_repair_q[i].err_cnt);
             g_repair_q[i].used = 0u;
         } else if (g_repair_q[i].send_at_us < next_due) {
             next_due = g_repair_q[i].send_at_us;
         }
     }
+    tx_batch_flush(txb);
     return next_due;
 }
 
@@ -365,6 +597,8 @@ typedef struct app_ctx_s {
     swfec_stats_t      retired_enc_stats;
     swfec_stats_t      retired_dec_stats;
     swfec_out_pkt_t    out_pkts[2];
+    rx_batch_t         rx_batch;
+    tx_batch_t         tx_batch;
     uint64_t           client_last_beacon_us;
     uint32_t           client_last_fb_sr, client_last_fb_lr;
     uint64_t           now_ms;
@@ -399,7 +633,7 @@ static void emit_encoded(app_ctx_t *app, swfec_encoder_t *enc, const struct sock
             repair_q_push(app->tun_sock, dst, app->out_pkts[i].buf, app->out_pkts[i].len,
                           now_u + (uint64_t)delay_ms * 1000ULL, &enc->stats.send_errors);
         } else {
-            send_udp(app->tun_sock, app->out_pkts[i].buf, app->out_pkts[i].len, dst, &enc->stats.send_errors);
+            tx_batch_push(&app->tx_batch, app->tun_sock, app->out_pkts[i].buf, app->out_pkts[i].len, dst, &enc->stats.send_errors);
         }
     }
 }
@@ -427,7 +661,7 @@ static void maybe_send_beacon(
         uint8_t lbuf[SWFEC_HDR_SIZE + SWFEC_BEACON_BODY_SIZE];
         size_t blen = swfec_encode_beacon(enc, ++(*bseq), t_us, echo_us,
                                           (uint32_t)dec->stats.loss_events, lbuf, sizeof(lbuf));
-        if (blen > 0u) send_udp(app->tun_sock, lbuf, blen, dst, &enc->stats.send_errors);
+        if (blen > 0u) tx_batch_push(&app->tx_batch, app->tun_sock, lbuf, blen, dst, &enc->stats.send_errors);
         *last_us = t_us;
         return;
     }
@@ -435,7 +669,7 @@ static void maybe_send_beacon(
     if (!periodic && !(gap && (*last_us == 0ULL || t_us >= *last_us + 25000ULL))) return;
     uint8_t bbuf[SWFEC_HDR_SIZE + SWFEC_BEACON_EXT_SIZE];
     size_t blen = swfec_encode_beacon_ext(enc, dec, ++(*bseq), t_us, echo_us, app->now_ms, bbuf, sizeof(bbuf));
-    if (blen > 0u) send_udp(app->tun_sock, bbuf, blen, dst, &enc->stats.send_errors);
+    if (blen > 0u) tx_batch_push(&app->tx_batch, app->tun_sock, bbuf, blen, dst, &enc->stats.send_errors);
     *last_us = t_us;
     *lsr = dec->small_b.raw_loss_cnt;
     *llr = dec->large_b.raw_loss_cnt;
@@ -451,10 +685,10 @@ static void on_delivered(const uint8_t *payload, size_t len, void *ctx_ptr) {
     app_ctx_t *app = dc->app;
     if (app->is_server) {
         if (dc->peer && app->has_upstream && dc->peer->up_sock != INVALID_SOCK_VAL) {
-            send_udp(dc->peer->up_sock, payload, len, &app->up_addr, &dc->peer->dec.stats.send_errors);
+            tx_batch_push(&app->tx_batch, dc->peer->up_sock, payload, len, &app->up_addr, &dc->peer->dec.stats.send_errors);
         }
     } else if (app->has_app) {
-        send_udp(app->local_sock, payload, len, &app->app_addr, &app->client_dec->stats.send_errors);
+        tx_batch_push(&app->tx_batch, app->local_sock, payload, len, &app->app_addr, &app->client_dec->stats.send_errors);
     }
 }
 
@@ -509,6 +743,7 @@ static auth_peer_t *server_get_peer(app_ctx_t *app, const struct sockaddr_in *sr
             return NULL;
         }
         slot = oldest_idx;
+        tx_batch_flush(&app->tx_batch);
         server_record_retired_sid(app, app->peers[slot]->peer_sid);
         repair_q_clear_owner(&app->peers[slot]->enc.stats.send_errors);
         fold_stats(&app->retired_enc_stats, &app->peers[slot]->enc.stats);
@@ -638,7 +873,7 @@ static void handle_stats_cmd(app_ctx_t *app, char *cmd, const struct sockaddr_in
     } else {
         snprintf(reply, sizeof(reply), "{\"ok\":false,\"error\":\"unknown command\"}");
     }
-    send_udp(app->stats_sock, (const uint8_t *)reply, strlen(reply), from, NULL);
+    tx_batch_push(&app->tx_batch, app->stats_sock, (const uint8_t *)reply, strlen(reply), from, NULL);
 }
 
 int main(int argc, char **argv) {
@@ -727,6 +962,9 @@ int main(int argc, char **argv) {
     app.local_sock = INVALID_SOCK_VAL;
     app.tun_sock = INVALID_SOCK_VAL;
     app.stats_sock = INVALID_SOCK_VAL;
+#ifdef __linux__
+    app.tx_batch.sock = INVALID_SOCK_VAL;
+#endif
     app.is_server = (strcmp(role_str, "server") == 0);
     app.default_mode = mode;
     app.default_window_w = window_w;
@@ -861,13 +1099,12 @@ int main(int argc, char **argv) {
     uint64_t next_beacon_us = now_us();
     uint64_t beacon_interval_us = (beacon_hz > 0u) ? (1000000ULL / (uint64_t)beacon_hz) : 0ULL;
     uint32_t beacon_seq = 0u;
-    uint8_t rx_buf[2048];
 
     while (!g_stop) {
         uint64_t t_now_us = now_us();
         app.now_ms = t_now_us / 1000ULL;
 
-        uint64_t next_rep_us = repair_q_drain(app.tun_sock, t_now_us);
+        uint64_t next_rep_us = repair_q_drain(app.tun_sock, &app.tx_batch, t_now_us);
 
         if (beacon_interval_us > 0ULL && t_now_us >= next_beacon_us) {
             if (app.is_server) {
@@ -885,6 +1122,7 @@ int main(int argc, char **argv) {
                                   &app.client_last_beacon_us, &app.client_last_fb_sr, &app.client_last_fb_lr,
                                   &beacon_seq, t_now_us, beacon_interval_us);
             }
+            tx_batch_flush(&app.tx_batch);
             next_beacon_us = t_now_us + beacon_interval_us;
         }
 
@@ -896,6 +1134,7 @@ int main(int argc, char **argv) {
                 auth_peer_t *p = app.peers[i];
                 if (!p || !p->used) continue;
                 if (do_retire && app.now_ms >= p->last_seen_ms && (app.now_ms - p->last_seen_ms) > 120000ULL) {
+                    tx_batch_flush(&app.tx_batch);
                     server_record_retired_sid(&app, p->peer_sid);
                     repair_q_clear_owner(&p->enc.stats.send_errors);
                     fold_stats(&app.retired_enc_stats, &p->enc.stats);
@@ -965,77 +1204,70 @@ int main(int argc, char **argv) {
         app.now_ms = rx_us / 1000ULL;
 
         if (app.stats_sock != INVALID_SOCK_VAL && FD_ISSET(app.stats_sock, &rfds)) {
-            struct sockaddr_in csrc;
-            socklen_compat_t cl = (socklen_compat_t)sizeof(csrc);
-#ifdef _WIN32
-            int n = recvfrom(app.stats_sock, (char *)rx_buf, (int)sizeof(rx_buf) - 1, 0, (struct sockaddr *)&csrc, &cl);
-#else
-            ssize_t n = recvfrom(app.stats_sock, rx_buf, sizeof(rx_buf) - 1, 0, (struct sockaddr *)&csrc, &cl);
-#endif
-            if (n > 0 && (ntohl(csrc.sin_addr.s_addr) >> 24u) == 127u) {
-                rx_buf[n] = '\0';
-                handle_stats_cmd(&app, (char *)rx_buf, &csrc);
+            int nb = recv_udp_batch(app.stats_sock, &app.rx_batch, RX_BATCH_MAX);
+            for (int bi = 0; bi < nb; ++bi) {
+                size_t n = app.rx_batch.len[bi];
+                if (n > 0u && n < RX_BUF_CAP && (ntohl(app.rx_batch.src[bi].sin_addr.s_addr) >> 24u) == 127u) {
+                    app.rx_batch.buf[bi][n] = '\0';
+                    handle_stats_cmd(&app, (char *)app.rx_batch.buf[bi], &app.rx_batch.src[bi]);
+                }
             }
+            tx_batch_flush(&app.tx_batch);
         }
 
         if (!app.is_server && app.local_sock != INVALID_SOCK_VAL && FD_ISSET(app.local_sock, &rfds)) {
-            struct sockaddr_in src;
-            socklen_compat_t sl = (socklen_compat_t)sizeof(src);
-#ifdef _WIN32
-            int n = recvfrom(app.local_sock, (char *)rx_buf, (int)sizeof(rx_buf), 0, (struct sockaddr *)&src, &sl);
-#else
-            ssize_t n = recvfrom(app.local_sock, rx_buf, sizeof(rx_buf), 0, (struct sockaddr *)&src, &sl);
-#endif
-            if (n > 0 && (size_t)n <= SWFEC_MAX_PASSTHROUGH_PAYLOAD) {
-                int src_ok = ((ntohl(src.sin_addr.s_addr) >> 24u) == 127u) ||
-                             (app.local_listen_ip_nbo != htonl(INADDR_ANY) &&
-                              src.sin_addr.s_addr == app.local_listen_ip_nbo);
-                if (src_ok) {
-                    app.app_addr = src;
-                    app.has_app = 1;
-                    emit_encoded(&app, app.client_enc, &app.peer_addr, rx_buf, (size_t)n, rx_us);
+            int nb = recv_udp_batch(app.local_sock, &app.rx_batch, RX_BATCH_MAX);
+            for (int bi = 0; bi < nb; ++bi) {
+                size_t n = app.rx_batch.len[bi];
+                if (n > 0u && n <= SWFEC_MAX_PASSTHROUGH_PAYLOAD) {
+                    struct sockaddr_in src = app.rx_batch.src[bi];
+                    int src_ok = ((ntohl(src.sin_addr.s_addr) >> 24u) == 127u) ||
+                                 (app.local_listen_ip_nbo != htonl(INADDR_ANY) &&
+                                  src.sin_addr.s_addr == app.local_listen_ip_nbo);
+                    if (src_ok) {
+                        app.app_addr = src;
+                        app.has_app = 1;
+                        emit_encoded(&app, app.client_enc, &app.peer_addr, app.rx_batch.buf[bi], n, rx_us);
+                    }
                 }
             }
+            tx_batch_flush(&app.tx_batch);
         }
 
         if (app.is_server) {
             for (int i = 0; i < MAX_AUTH_PEERS; ++i) {
                 auth_peer_t *p = app.peers[i];
                 if (!p || !p->used || p->up_sock == INVALID_SOCK_VAL || !FD_ISSET(p->up_sock, &rfds)) continue;
-                struct sockaddr_in src;
-                socklen_compat_t sl = (socklen_compat_t)sizeof(src);
-#ifdef _WIN32
-                int n = recvfrom(p->up_sock, (char *)rx_buf, (int)sizeof(rx_buf), 0, (struct sockaddr *)&src, &sl);
-#else
-                ssize_t n = recvfrom(p->up_sock, rx_buf, sizeof(rx_buf), 0, (struct sockaddr *)&src, &sl);
-#endif
-                if (n > 0 && (size_t)n <= SWFEC_MAX_PASSTHROUGH_PAYLOAD &&
-                    src.sin_addr.s_addr == app.up_addr.sin_addr.s_addr &&
-                    src.sin_port == app.up_addr.sin_port) {
-                    emit_encoded(&app, &p->enc, &p->peer_addr, rx_buf, (size_t)n, rx_us);
+                int nb = recv_udp_batch(p->up_sock, &app.rx_batch, RX_BATCH_MAX);
+                for (int bi = 0; bi < nb; ++bi) {
+                    size_t n = app.rx_batch.len[bi];
+                    if (n > 0u && n <= SWFEC_MAX_PASSTHROUGH_PAYLOAD &&
+                        app.rx_batch.src[bi].sin_addr.s_addr == app.up_addr.sin_addr.s_addr &&
+                        app.rx_batch.src[bi].sin_port == app.up_addr.sin_port) {
+                        emit_encoded(&app, &p->enc, &p->peer_addr, app.rx_batch.buf[bi], n, rx_us);
+                    }
                 }
+                tx_batch_flush(&app.tx_batch);
             }
         }
 
         if (FD_ISSET(app.tun_sock, &rfds)) {
-            struct sockaddr_in src;
-            socklen_compat_t sl = (socklen_compat_t)sizeof(src);
-#ifdef _WIN32
-            int n = recvfrom(app.tun_sock, (char *)rx_buf, (int)sizeof(rx_buf), 0, (struct sockaddr *)&src, &sl);
-#else
-            ssize_t n = recvfrom(app.tun_sock, rx_buf, sizeof(rx_buf), 0, (struct sockaddr *)&src, &sl);
-#endif
-            if (n > 0) {
+            int nb = recv_udp_batch(app.tun_sock, &app.rx_batch, RX_BATCH_MAX);
+            for (int bi = 0; bi < nb; ++bi) {
+                size_t n = app.rx_batch.len[bi];
+                if (n == 0u) continue;
+                const uint8_t *pkt = app.rx_batch.buf[bi];
+                struct sockaddr_in src = app.rx_batch.src[bi];
                 if (app.is_server) {
                     swfec_hdr_info_t h;
-                    if (swfec_auth_and_parse(app.k_mask, app.k_mac, rx_buf, (size_t)n, &h) != 0) {
+                    if (swfec_auth_and_parse(app.k_mask, app.k_mac, pkt, n, &h) != 0) {
                         app.retired_dec_stats.auth_errors++;
                     } else {
                         auth_peer_t *p = server_get_peer(&app, &src, &h);
                         if (p) {
                             int accepted = 0;
                             deliver_ctx_t dc = {&app, p};
-                            (void)swfec_decode_packet(&p->dec, rx_buf, (size_t)n, app.now_ms,
+                            (void)swfec_decode_packet(&p->dec, pkt, n, app.now_ms,
                                                       on_delivered, &dc, &p->owd, rx_us, &accepted, NULL);
                             if (accepted) {
                                 p->last_seen_ms = app.now_ms;
@@ -1067,7 +1299,7 @@ int main(int argc, char **argv) {
                         deliver_ctx_t dc = {&app, NULL};
                         swfec_hdr_info_t h;
                         memset(&h, 0, sizeof(h));
-                        (void)swfec_decode_packet(app.client_dec, rx_buf, (size_t)n, app.now_ms,
+                        (void)swfec_decode_packet(app.client_dec, pkt, n, app.now_ms,
                                                   on_delivered, &dc, &app.client_owd, rx_us, &accepted, &h);
                         if (accepted) {
                             if (h.type == PKT_OWD_BEACON) {
@@ -1081,6 +1313,7 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+            tx_batch_flush(&app.tx_batch);
         }
     }
 
