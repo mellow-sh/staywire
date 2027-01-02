@@ -534,14 +534,21 @@ class NetnsWorker:
         srv_log = os.path.join(log_dir, f"{tag}_srv.log")
         cli_log = os.path.join(log_dir, f"{tag}_cli.log")
         psk_hex = secrets.token_hex(32)
+        cli_stats_port = 14101
+        srv_stats_port = 14102
 
         self.apply_regime(reg)
         srv_cmd, cli_cmd, target = self.build_tunnel_cmds(c, psk_hex)
+        if c["kind"] == "staywire":
+            srv_cmd = srv_cmd + ["--stats-bind", f"127.0.0.1:{srv_stats_port}"]
+            cli_cmd = cli_cmd + ["--stats-bind", f"127.0.0.1:{cli_stats_port}"]
         write_json(recv_cfg, {"role": "recv", "bind": "0.0.0.0:5000", "out": recv_json})
         write_json(send_cfg, {"role": "send", "target": target, "profile": reg["profile"],
                               "duration": duration, "seed": seed, "out": send_json})
 
         recv_p = send_p = tun_s = tun_c = bulk_s = bulk_c = None
+        sw_cli_stats = {}
+        sw_srv_stats = {}
         flow_life0 = self.read_flow_counters()
         life_t0 = time.monotonic()
         try:
@@ -589,6 +596,25 @@ class NetnsWorker:
                 raise RuntimeError(f"Sender failed {tag}: rc={send_p.returncode}")
             send_p = None
             time.sleep(drain_s)
+
+            if c["kind"] == "staywire":
+                qcode = (
+                    "import socket,sys;"
+                    "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
+                    "s.settimeout(0.4);"
+                    "s.sendto(b'STATS',('127.0.0.1',int(sys.argv[1])));"
+                    "print(s.recvfrom(4096)[0].decode('utf-8'))"
+                )
+                for ns, sp, dst_k in ((self.ns_g, cli_stats_port, "cli"), (self.ns_s, srv_stats_port, "srv")):
+                    r_st = ns_sh(ns, ["python3", "-c", qcode, str(sp)], check=False)
+                    if r_st.returncode == 0 and r_st.stdout.strip():
+                        try:
+                            if dst_k == "cli":
+                                sw_cli_stats = json.loads(r_st.stdout.strip())
+                            else:
+                                sw_srv_stats = json.loads(r_st.stdout.strip())
+                        except ValueError:
+                            pass
 
             wall1 = time.monotonic()
             cpu_s1 = read_proc_cpu_ticks(tun_s.pid) if tun_s else 0
@@ -688,6 +714,16 @@ class NetnsWorker:
             "ooo_pkts": rd["ooo_pkts"],
             "dup_pkts": rd["dup_pkts"],
             "corrupt_pkts": corrupt_pkts,
+            "enc_sack_excluded": int(sw_cli_stats.get("enc_sack_excluded", 0)),
+            "prefade_triggers": int(sw_cli_stats.get("prefade_triggers", 0)),
+            "avg_rep_span": round(
+                sw_srv_stats["dec_sum_rep_span"] / sw_srv_stats["dec_rep_span_samples"], 3
+            ) if sw_srv_stats.get("dec_rep_span_samples") else 0.0,
+            "max_rep_span": int(sw_srv_stats.get("dec_max_rep_span", 0)),
+            "avg_active_cols": round(
+                sw_srv_stats["dec_sum_row_cols"] / sw_srv_stats["dec_row_col_samples"], 3
+            ) if sw_srv_stats.get("dec_row_col_samples") else 0.0,
+            "max_active_cols": int(sw_srv_stats.get("dec_max_active_cols", 0)),
             "send_errors": sd["send_errors"],
             "ip_frags": tot_fr,
             "rev_kbps": round(rev_kbps, 3),

@@ -1,7 +1,8 @@
 /*
  * swfec.c - Deterministic Cauchy / Tetrys-2009 systematic sliding-window FEC (SW-FEC).
- * Bimodal Small (<=256B, 260B slot) and Large (>256B..1376B, 1380B slot) buckets,
- * full-packet 8B SipHash-2-4 MAC, zero random padding, and per-row safe pivot expiry.
+ * Bimodal Small (<=320B, 324B slot) and Large (>320B..1376B, 1380B slot) buckets,
+ * full-packet 8B SipHash-2-4 MAC, zero random padding, SACK prefix pruning,
+ * RFC 9265 pre-fade gating, and per-row safe pivot expiry.
  */
 #include "swfec.h"
 #include "gf256.h"
@@ -275,6 +276,29 @@ static void init_dec_bucket(swfec_dec_bucket_t *b, int is_small) {
     b->max_sym_len = is_small ? (uint16_t)SWFEC_SMALL_CODED_MAX : (uint16_t)SWFEC_LARGE_CODED_MAX;
 }
 
+void swfec_sid_ring_init(swfec_sid_ring_t *r, uint32_t *buf, uint32_t cap) {
+    if (!r) return;
+    r->buf = buf;
+    r->cap = cap;
+    r->idx = 0u;
+    if (buf && cap > 0u) memset(buf, 0, sizeof(uint32_t) * cap);
+}
+
+int swfec_sid_ring_contains(const swfec_sid_ring_t *r, uint32_t sid) {
+    if (sid == 0u || !r || !r->buf || r->cap == 0u) return (sid == 0u) ? 1 : 0;
+    for (uint32_t i = 0; i < r->cap; ++i) {
+        if (r->buf[i] == sid) return 1;
+    }
+    return 0;
+}
+
+void swfec_sid_ring_record(swfec_sid_ring_t *r, uint32_t sid) {
+    if (sid == 0u || !r || !r->buf || r->cap == 0u) return;
+    if (swfec_sid_ring_contains(r, sid)) return;
+    r->buf[r->idx] = sid;
+    r->idx = (r->idx + 1u) % r->cap;
+}
+
 void swfec_encoder_init(swfec_encoder_t *enc, swfec_mode_t mode, uint32_t window_w, const uint8_t psk[SWFEC_PSK_LEN]) {
     gf256_init();
     memset(enc, 0, sizeof(*enc));
@@ -282,6 +306,7 @@ void swfec_encoder_init(swfec_encoder_t *enc, swfec_mode_t mode, uint32_t window
     enc->adaptive_level = SWFEC_MODE_PASSTHROUGH;
     enc->window_w = clamp_w(window_w);
     enc->session_id = 1u;
+    enc->enc_max_age_ms = SWFEC_ENC_MAX_AGE_MS;
     enc->rng_state = 0xC0FFEE42u;
     if (psk) {
         memcpy(enc->k_mask, psk, 16u);
@@ -291,6 +316,42 @@ void swfec_encoder_init(swfec_encoder_t *enc, swfec_mode_t mode, uint32_t window
     init_enc_bucket(&enc->large_b, 0);
     enc->small_b.ring = enc->small_ring;
     enc->large_b.ring = enc->large_ring;
+}
+
+void swfec_encoder_set_max_age_ms(swfec_encoder_t *enc, uint64_t max_age_ms) {
+    if (!enc) return;
+    if (max_age_ms < 20ULL) max_age_ms = 20ULL;
+    if (max_age_ms > SWFEC_ENC_MAX_AGE_MS) max_age_ms = SWFEC_ENC_MAX_AGE_MS;
+    enc->enc_max_age_ms = max_age_ms;
+}
+
+void swfec_encoder_reset_peer_state(swfec_encoder_t *enc) {
+    if (!enc) return;
+    enc->has_peer_loss_base = 0u;
+    enc->has_peer_ext_base = 0u;
+    enc->last_peer_loss_events = 0u;
+    enc->owd_win_idx = 0u;
+    enc->owd_win_cnt = 0u;
+    enc->owd_hist_cnt = 0u;
+    enc->owd_jdelta_idx = 0u;
+    enc->owd_jdelta_cnt = 0u;
+    enc->last_prefade_ms = 0ULL;
+    enc->fwd_owd_ema_ms = 0.0;
+    enc->fwd_owd_min_ms = 0.0;
+    enc->small_b.peer_sack_valid = 0u;
+    enc->small_b.peer_sack_base = 0u;
+    enc->small_b.peer_sack_mask = 0ULL;
+    enc->small_b.peer_sack_rx_ms = 0ULL;
+    enc->small_b.prefade_until_ms = 0ULL;
+    enc->small_b.loss_streak = 0u;
+    enc->small_b.last_raw_loss = 0u;
+    enc->large_b.peer_sack_valid = 0u;
+    enc->large_b.peer_sack_base = 0u;
+    enc->large_b.peer_sack_mask = 0ULL;
+    enc->large_b.peer_sack_rx_ms = 0ULL;
+    enc->large_b.prefade_until_ms = 0ULL;
+    enc->large_b.loss_streak = 0u;
+    enc->large_b.last_raw_loss = 0u;
 }
 
 void swfec_encoder_set_session_id(swfec_encoder_t *enc, uint32_t session_id) {
@@ -376,35 +437,67 @@ static uint8_t popcnt16(uint16_t x) {
 
 static void update_bucket_level(
     swfec_enc_bucket_t *b,
+    int is_small,
     uint16_t delta,
     uint16_t gap_mask,
     double standing_q_ms,
     uint64_t now_ms
 ) {
     int congested = (standing_q_ms >= 14.0);
-    /* Standing-queue guard caps max FEC at 2:1 (never starves below 2:1 to passthrough). */
-    uint8_t max_lvl = congested ? 1u : 3u;
+    /* Tier 0 (<=320B interactive) is exempt from the standing-queue 2:1 clamp;
+     * Tier 1 (>320B bulk) remains clamped at <=2:1 per RFC 9265. */
+    uint8_t max_lvl = (congested && !is_small) ? 1u : 3u;
+    uint8_t prev_lv = b->level;
     uint8_t gap_bits = popcnt16(gap_mask);
     if (delta > 0u) {
+        uint64_t since_prev = (now_ms >= b->last_loss_ms) ? (now_ms - b->last_loss_ms) : 0ULL;
         b->last_loss_ms = now_ms;
-        if (b->loss_streak < 255u) b->loss_streak++;
-        if (delta >= 3u || (delta >= 2u && (b->level >= 2u || gap_bits >= 2u)) ||
-            (b->loss_streak >= 3u && b->level >= 2u)) {
-            b->level = 3u;
-        } else if (delta >= 2u) {
-            if (b->level < 2u) b->level = 2u;
-        } else if (b->level < 1u) {
-            b->level = 1u;
+        if (since_prev <= 3000ULL) {
+            if (b->loss_streak < 8u) b->loss_streak++;
+        } else {
+            b->loss_streak = 1u;
+        }
+        if (is_small) {
+            if (delta >= 2u || gap_bits >= 2u || b->loss_streak >= 3u) {
+                b->level = 3u;
+            } else if (b->loss_streak == 2u) {
+                if (b->level < 2u) b->level = 2u;
+            } else if (b->level < 1u) {
+                b->level = 1u;
+            }
+        } else {
+            if (delta >= 3u || (delta >= 2u && (b->level >= 2u || gap_bits >= 2u)) ||
+                (b->loss_streak >= 3u && b->level >= 2u)) {
+                b->level = 3u;
+            } else if (delta >= 2u || b->loss_streak == 2u) {
+                if (b->level < 2u) b->level = 2u;
+            } else if (b->level < 1u) {
+                b->level = 1u;
+            }
         }
         if (b->level > max_lvl) b->level = max_lvl;
+        if (prev_lv == 0u && b->level >= 1u) {
+            b->since_repair = 1u;
+        }
         return;
     }
     if (b->level > max_lvl) b->level = max_lvl;
+    if (is_small && now_ms < b->prefade_until_ms && standing_q_ms < 8.0 && b->level < 1u) {
+        b->level = 1u;
+        if (prev_lv == 0u) b->since_repair = 1u;
+        return;
+    }
     if (now_ms < b->last_loss_ms) return;
     uint64_t idle = now_ms - b->last_loss_ms;
-    uint64_t h3 = (b->loss_streak >= 4u) ? 300ULL : 200ULL;
-    uint64_t h2 = 380ULL;
-    uint64_t h1 = congested ? 8000ULL : ((b->loss_streak >= 2u) ? 1600ULL : 650ULL);
+    uint64_t h3 = (b->loss_streak >= 4u) ? 300ULL : 220ULL;
+    uint64_t h2 = 420ULL;
+    uint64_t h1;
+    if (congested) {
+        /* Do not pin 2:1 for 8000ms during pure bufferbloat with zero active loss. */
+        h1 = (b->loss_streak == 0u) ? 1000ULL : (is_small ? 2500ULL : 5500ULL);
+    } else {
+        h1 = (b->loss_streak >= 2u) ? 1600ULL : 650ULL;
+    }
     if (b->level == 3u && idle >= h3) {
         b->level = 2u;
         b->last_loss_ms = now_ms;
@@ -422,7 +515,27 @@ static void update_bucket_level(
 }
 
 void swfec_encoder_on_peer_feedback_ex(swfec_encoder_t *enc, const swfec_decoder_t *dec, uint64_t now_ms) {
-    if (!enc || !dec || enc->mode != SWFEC_MODE_ADAPTIVE) return;
+    if (!enc || !dec) return;
+    if (dec->has_session && (!enc->has_peer_sid || dec->active_session_id != enc->last_peer_sid)) {
+        swfec_encoder_reset_peer_state(enc);
+        enc->has_peer_sid = 1u;
+        enc->last_peer_sid = dec->active_session_id;
+    }
+    if (dec->peer_has_v3) {
+        if (dec->peer_v3_flags & SWFEC_V3_FLAG_S_SACK_VALID) {
+            enc->small_b.peer_sack_valid = 1u;
+            enc->small_b.peer_sack_base = dec->peer_s_sack_base;
+            enc->small_b.peer_sack_mask = dec->peer_s_sack_mask;
+            enc->small_b.peer_sack_rx_ms = now_ms;
+        }
+        if (dec->peer_v3_flags & SWFEC_V3_FLAG_L_SACK_VALID) {
+            enc->large_b.peer_sack_valid = 1u;
+            enc->large_b.peer_sack_base = dec->peer_l_sack_base;
+            enc->large_b.peer_sack_mask = dec->peer_l_sack_mask;
+            enc->large_b.peer_sack_rx_ms = now_ms;
+        }
+    }
+    if (enc->mode != SWFEC_MODE_ADAPTIVE) return;
     if (!dec->peer_has_ext) {
         swfec_encoder_on_peer_feedback(enc, dec->peer_rx_loss_events, now_ms);
         return;
@@ -443,23 +556,73 @@ void swfec_encoder_on_peer_feedback_ex(swfec_encoder_t *enc, const swfec_decoder
     }
     double standing_q_ms = (valid_n >= 2u) ? win_min : 0.0;
     enc->fwd_owd_min_ms = standing_q_ms;
+    if (standing_q_ms >= 14.0) {
+        enc->small_b.prefade_until_ms = 0ULL;
+    }
     if (!enc->has_peer_ext_base) {
         enc->has_peer_ext_base = 1u;
         enc->fwd_owd_ema_ms = owd_ms;
         enc->small_b.last_raw_loss = dec->peer_s_raw;
         enc->large_b.last_raw_loss = dec->peer_l_raw;
         enc->small_b.last_loss_ms = enc->large_b.last_loss_ms = now_ms;
+        enc->owd_hist_ms[0] = owd_ms;
+        enc->owd_hist_cnt = 1u;
         return;
     }
+    double prev_owd = enc->owd_hist_ms[0];
+    double jdelta = (owd_ms >= prev_owd) ? (owd_ms - prev_owd) : (prev_owd - owd_ms);
+    enc->owd_jdelta_ms[enc->owd_jdelta_idx] = jdelta;
+    enc->owd_jdelta_idx = (uint8_t)((enc->owd_jdelta_idx + 1u) % 8u);
+    if (enc->owd_jdelta_cnt < 8u) enc->owd_jdelta_cnt++;
+    int high_j_cnt = 0;
+    for (uint8_t i = 0; i < enc->owd_jdelta_cnt; ++i) {
+        if (enc->owd_jdelta_ms[i] > 6.0) high_j_cnt++;
+    }
+    int steady_high_jitter = (enc->owd_jdelta_cnt >= 6u && high_j_cnt >= 4);
+    int monotonic_ramp = (enc->owd_hist_cnt >= 4u &&
+                          owd_ms > enc->owd_hist_ms[0] &&
+                          enc->owd_hist_ms[0] > enc->owd_hist_ms[1] &&
+                          enc->owd_hist_ms[1] > enc->owd_hist_ms[2]);
+    double prev_min = enc->owd_hist_ms[0];
+    for (uint8_t i = 1u; i < enc->owd_hist_cnt; ++i) {
+        if (enc->owd_hist_ms[i] < prev_min) prev_min = enc->owd_hist_ms[i];
+    }
+    if (standing_q_ms < 8.0 &&
+        !(dec->peer_v3_flags & SWFEC_V3_FLAG_REO_ACTIVE) &&
+        !steady_high_jitter &&
+        !monotonic_ramp &&
+        (enc->last_prefade_ms == 0ULL || (now_ms >= enc->last_prefade_ms && (now_ms - enc->last_prefade_ms) >= 600ULL))) {
+        int iat_trig = (dec->peer_has_v3 &&
+                        (dec->peer_v3_flags & SWFEC_V3_FLAG_SMALL_STEADY) &&
+                        dec->peer_small_iat_ratio_q8 >= 896u);
+        int small_tx_live = (enc->small_b.last_tx_ms > 0ULL && now_ms >= enc->small_b.last_tx_ms &&
+                             (now_ms - enc->small_b.last_tx_ms) <= 200ULL) ||
+                            (dec->peer_has_v3 && (dec->peer_v3_flags & SWFEC_V3_FLAG_SMALL_ACTIVE));
+        int owd_trig = (small_tx_live && enc->owd_hist_cnt >= 2u && prev_min < 6.0 &&
+                        owd_ms >= 16.0 && (owd_ms - prev_owd) >= 14.0);
+        if (iat_trig || owd_trig) {
+            enc->stats.prefade_triggers++;
+            enc->last_prefade_ms = now_ms;
+            enc->small_b.prefade_until_ms = now_ms + 280ULL;
+        }
+    }
+    enc->owd_hist_ms[3] = enc->owd_hist_ms[2];
+    enc->owd_hist_ms[2] = enc->owd_hist_ms[1];
+    enc->owd_hist_ms[1] = enc->owd_hist_ms[0];
+    enc->owd_hist_ms[0] = owd_ms;
+    if (enc->owd_hist_cnt < 4u) enc->owd_hist_cnt++;
+
     enc->fwd_owd_ema_ms += ((owd_ms > enc->fwd_owd_ema_ms) ? 0.45 : 0.20) * (owd_ms - enc->fwd_owd_ema_ms);
     uint16_t ds = (uint16_t)(dec->peer_s_raw - enc->small_b.last_raw_loss);
     uint16_t dl = (uint16_t)(dec->peer_l_raw - enc->large_b.last_raw_loss);
     enc->small_b.last_raw_loss = dec->peer_s_raw;
     enc->large_b.last_raw_loss = dec->peer_l_raw;
-    update_bucket_level(&enc->small_b, ds, dec->peer_s_gap, standing_q_ms, now_ms);
-    update_bucket_level(&enc->large_b, dl, dec->peer_l_gap, standing_q_ms, now_ms);
-    if (enc->small_b.level >= 1u && enc->large_b.level < 1u) {
-        enc->large_b.level = 1u;
+    update_bucket_level(&enc->small_b, 1, ds, dec->peer_s_gap, standing_q_ms, now_ms);
+    update_bucket_level(&enc->large_b, 0, dl, dec->peer_l_gap, standing_q_ms, now_ms);
+    if (dl > 0u && enc->small_b.level < 1u) {
+        enc->small_b.level = 1u;
+        enc->small_b.last_loss_ms = now_ms;
+        enc->small_b.since_repair = 1u;
     }
     enc->adaptive_level = swfec_encoder_effective_mode(enc);
 }
@@ -479,6 +642,7 @@ void swfec_decoder_init(swfec_decoder_t *dec, uint32_t window_w, uint64_t expiry
     dec->small_b.rows = dec->small_rows;
     dec->large_b.hist = dec->large_hist;
     dec->large_b.rows = dec->large_rows;
+    swfec_sid_ring_init(&dec->retired_ring, dec->retired_sids, SWFEC_RETIRED_SIDS_CAP);
 }
 
 void swfec_decoder_reset_stream(swfec_decoder_t *dec, owd_tracker_t *owd_opt) {
@@ -513,15 +677,30 @@ void swfec_decoder_reset_stream(swfec_decoder_t *dec, owd_tracker_t *owd_opt) {
     dec->pt_max_seq = 0u;
     memset(dec->pt_bits, 0, sizeof(dec->pt_bits));
     dec->beacon_started = 0u;
+    dec->last_any_src_rx_ms = 0ULL;
     dec->beacon_session_id = 0u;
     dec->beacon_max_seq = 0u;
     dec->peer_has_ext = 0u;
+    dec->peer_has_v3 = 0u;
+    dec->peer_s_sack_base = dec->peer_l_sack_base = 0u;
+    dec->peer_s_sack_mask = dec->peer_l_sack_mask = 0ULL;
+    dec->peer_small_iat_ratio_q8 = 0u;
+    dec->peer_v3_flags = 0u;
     dec->small_b.raw_started = 0u;
     dec->small_b.raw_max_esi = dec->small_b.raw_checked_esi = 0u;
     memset(dec->small_b.raw_bits, 0, sizeof(dec->small_b.raw_bits));
     dec->small_b.reo_until_ms = 0ULL;
     memset(dec->small_b.rep_seen_used, 0, sizeof(dec->small_b.rep_seen_used));
     dec->small_b.rep_seen_idx = 0u;
+    dec->small_b.last_src_rx_ms = 0ULL;
+    dec->small_b.last_src_esi = 0u;
+    dec->small_b.last_src_esi_ok = 0u;
+    memset(dec->small_b.iat_ring_ms, 0, sizeof(dec->small_b.iat_ring_ms));
+    dec->small_b.iat_ring_idx = 0u;
+    dec->small_b.iat_ring_cnt = 0u;
+    dec->small_b.steady_cnt = 0u;
+    dec->small_b.peak_iat_ratio_q8 = 0u;
+    dec->small_b.peak_iat_ts_ms = 0ULL;
     dec->large_b.raw_started = 0u;
     dec->large_b.raw_max_esi = dec->large_b.raw_checked_esi = 0u;
     memset(dec->large_b.raw_bits, 0, sizeof(dec->large_b.raw_bits));
@@ -701,6 +880,7 @@ int swfec_encode_packet(
     swfec_enc_bucket_t *b = is_small ? &enc->small_b : &enc->large_b;
     swfec_mode_t eff_mode = swfec_encoder_effective_mode(enc);
     uint32_t esi = b->next_esi++;
+    b->last_tx_ms = now_ms;
 
     /* Source packet ALWAYS emitted immediately with 0 ms delay and zero random padding. */
     uint8_t pad_len = 0u;
@@ -750,17 +930,34 @@ int swfec_encode_packet(
     if (win_len > SWFEC_MAX_W) win_len = SWFEC_MAX_W;
     if (win_len == 0u) return 1;
     uint32_t fss = esi + 1u - win_len;
+    uint64_t max_age_ms = (enc->enc_max_age_ms > 0ULL) ? enc->enc_max_age_ms : SWFEC_ENC_MAX_AGE_MS;
     while (win_len > 1u) {
         const uint8_t *lead = cslot_at(b->ring, b->slot_stride, fss % b->ring_slots);
         uint8_t lvalid = *lead;
         uint32_t lesi = is_small ? ((const swfec_small_slot_t *)lead)->esi : ((const swfec_large_slot_t *)lead)->esi;
         uint64_t lts = is_small ? ((const swfec_small_slot_t *)lead)->ts_ms : ((const swfec_large_slot_t *)lead)->ts_ms;
-        if (!lvalid || lesi != fss || (now_ms > lts && (now_ms - lts) > SWFEC_ENC_MAX_AGE_MS)) {
+        if (!lvalid || lesi != fss || (now_ms > lts && (now_ms - lts) > max_age_ms)) {
             fss++;
             win_len--;
             continue;
         }
         break;
+    }
+    /* Wrap-safe RFC 9407 contiguous SACK prefix pruning: never omit interior holes. */
+    if (b->peer_sack_valid && !(now_ms > b->peer_sack_rx_ms && (now_ms - b->peer_sack_rx_ms) > 500ULL)) {
+        while (win_len > 1u) {
+            int32_t sd = (int32_t)(fss - b->peer_sack_base);
+            int sacked = 0;
+            if (sd < 0 && sd >= -(int32_t)SWFEC_HARD_RETIRE_SPAN) {
+                sacked = 1;
+            } else if (sd >= 1 && sd <= 64) {
+                sacked = (int)((b->peer_sack_mask >> (uint32_t)(sd - 1)) & 1ULL);
+            }
+            if (!sacked) break;
+            fss++;
+            win_len--;
+            enc->stats.enc_sack_excluded++;
+        }
     }
     uint8_t repair_id = (uint8_t)(b->next_repair_id++ & 0x7Fu);
 
@@ -865,6 +1062,88 @@ size_t swfec_encode_beacon_ext(
     return SWFEC_HDR_SIZE + SWFEC_BEACON_EXT_SIZE;
 }
 
+void swfec_dec_sack_snapshot(const swfec_dec_bucket_t *b, uint32_t *base_out, uint64_t *mask_out, uint8_t *valid_out) {
+    if (!b || !b->started || !b->deliv_started) {
+        if (base_out) *base_out = 0u;
+        if (mask_out) *mask_out = 0ULL;
+        if (valid_out) *valid_out = 0u;
+        return;
+    }
+    uint32_t base = b->contig_next_esi;
+    if ((int32_t)(b->win_base_esi - base) > 0) base = b->win_base_esi;
+    for (uint32_t step = 0; step < SWFEC_RING_SLOTS; ++step) {
+        if (!bitmap_is_set(b->deliv_started, b->deliv_max_esi, b->deliv_bits, base)) break;
+        base++;
+    }
+    uint64_t mask = 0ULL;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (bitmap_is_set(b->deliv_started, b->deliv_max_esi, b->deliv_bits, base + 1u + i)) {
+            mask |= (1ULL << i);
+        }
+    }
+    if (base_out) *base_out = base;
+    if (mask_out) *mask_out = mask;
+    if (valid_out) *valid_out = 1u;
+}
+
+size_t swfec_encode_beacon_v3(
+    swfec_encoder_t *enc,
+    const swfec_decoder_t *dec,
+    uint32_t seq,
+    uint64_t tx_us,
+    uint32_t echo_owd_delta_us,
+    uint64_t now_ms,
+    uint8_t *out,
+    size_t out_cap
+) {
+    if (!enc || !dec || !out || out_cap < (SWFEC_HDR_SIZE + SWFEC_BEACON_V3_SIZE)) return 0u;
+    uint32_t sb = 0u, lb = 0u;
+    uint16_t sm = swfec_dec_gap_mask(&dec->small_b, now_ms, &sb);
+    uint16_t lm = swfec_dec_gap_mask(&dec->large_b, now_ms, &lb);
+    uint32_t s_sack_base = 0u, l_sack_base = 0u;
+    uint64_t s_sack_mask = 0ULL, l_sack_mask = 0ULL;
+    uint8_t s_valid = 0u, l_valid = 0u;
+    swfec_dec_sack_snapshot(&dec->small_b, &s_sack_base, &s_sack_mask, &s_valid);
+    swfec_dec_sack_snapshot(&dec->large_b, &l_sack_base, &l_sack_mask, &l_valid);
+
+    uint16_t flags = 0u;
+    if (s_valid) flags |= SWFEC_V3_FLAG_S_SACK_VALID;
+    if (l_valid) flags |= SWFEC_V3_FLAG_L_SACK_VALID;
+    if (dec->small_b.steady_cnt >= 8u) flags |= SWFEC_V3_FLAG_SMALL_STEADY;
+    if (now_ms < dec->small_b.reo_until_ms || now_ms < dec->large_b.reo_until_ms) {
+        flags |= SWFEC_V3_FLAG_REO_ACTIVE;
+    }
+    if (dec->small_b.started && now_ms >= dec->small_b.last_rx_ms && (now_ms - dec->small_b.last_rx_ms) <= 200ULL) {
+        flags |= SWFEC_V3_FLAG_SMALL_ACTIVE;
+    }
+    uint16_t iat_q8 = 0u;
+    if (dec->small_b.peak_iat_ratio_q8 > 0u &&
+        now_ms >= dec->small_b.peak_iat_ts_ms &&
+        (now_ms - dec->small_b.peak_iat_ts_ms) <= 250ULL) {
+        iat_q8 = dec->small_b.peak_iat_ratio_q8;
+    }
+
+    uint8_t *body = out + SWFEC_HDR_SIZE;
+    put_be64(body, tx_us);
+    put_be32(body + 8, echo_owd_delta_us);
+    put_be32(body + 12, (uint32_t)dec->stats.loss_events);
+    put_be32(body + 16, sb);
+    put_be16(body + 20, sm);
+    put_be16(body + 22, (uint16_t)dec->small_b.raw_loss_cnt);
+    put_be32(body + 24, lb);
+    put_be16(body + 28, lm);
+    put_be16(body + 30, (uint16_t)dec->large_b.raw_loss_cnt);
+    put_be32(body + 32, s_sack_base);
+    put_be64(body + 36, s_sack_mask);
+    put_be32(body + 44, l_sack_base);
+    put_be64(body + 48, l_sack_mask);
+    put_be16(body + 56, iat_q8);
+    put_be16(body + 58, flags);
+    seal_packet(enc, out, PKT_OWD_BEACON, SWFEC_BUCKET_SMALL, 0u,
+                enc->session_id, seq, (uint8_t)enc->window_w, 0u, SWFEC_BEACON_V3_SIZE);
+    return SWFEC_HDR_SIZE + SWFEC_BEACON_V3_SIZE;
+}
+
 int swfec_auth_and_parse(
     const uint8_t k_mask[16],
     const uint8_t k_mac[16],
@@ -907,7 +1186,9 @@ int swfec_auth_and_parse(
     uint8_t u8_c = plain[11];
 
     if (typ == PKT_OWD_BEACON) {
-        if (body_len != SWFEC_BEACON_BODY_SIZE && body_len != SWFEC_BEACON_EXT_SIZE) return -1;
+        if (body_len != SWFEC_BEACON_BODY_SIZE &&
+            body_len != SWFEC_BEACON_EXT_SIZE &&
+            body_len != SWFEC_BEACON_V3_SIZE) return -1;
     } else if (typ == PKT_PASSTHROUGH) {
         if (body_len > SWFEC_MAX_PASSTHROUGH_PAYLOAD) return -1;
     } else if (typ == PKT_SOURCE) {
@@ -1244,6 +1525,11 @@ static void solve_rref_bucket(
                     }
                 } else {
                     store_work_row(b, is_small, i, &r);
+                    if (stats && nz >= 1) {
+                        stats->dec_sum_row_cols += (uint64_t)nz;
+                        stats->dec_row_col_samples++;
+                        if ((uint64_t)nz > stats->dec_max_active_cols) stats->dec_max_active_cols = (uint64_t)nz;
+                    }
                 }
             }
             continue;
@@ -1338,6 +1624,11 @@ static void solve_rref_bucket(
         cand.used = 1u;
         if (cand.created_ms == 0ULL) cand.created_ms = now_ms;
         store_work_row(b, is_small, (uint32_t)free_idx, &cand);
+        if (stats && nz >= 1) {
+            stats->dec_sum_row_cols += (uint64_t)nz;
+            stats->dec_row_col_samples++;
+            if ((uint64_t)nz > stats->dec_max_active_cols) stats->dec_max_active_cols = (uint64_t)nz;
+        }
 
         for (uint32_t i = 0; i < b->max_rows; ++i) {
             if ((int)i == free_idx) continue;
@@ -1375,6 +1666,11 @@ static void solve_rref_bucket(
                 }
             } else {
                 store_work_row(b, is_small, i, &q);
+                if (stats && q_nz >= 1) {
+                    stats->dec_sum_row_cols += (uint64_t)q_nz;
+                    stats->dec_row_col_samples++;
+                    if ((uint64_t)q_nz > stats->dec_max_active_cols) stats->dec_max_active_cols = (uint64_t)q_nz;
+                }
             }
         }
     }
@@ -1397,6 +1693,15 @@ static void reset_single_bucket(swfec_dec_bucket_t *b, int is_small, void *hist,
     b->reo_until_ms = 0ULL;
     memset(b->rep_seen_used, 0, sizeof(b->rep_seen_used));
     b->rep_seen_idx = 0u;
+    b->last_src_rx_ms = 0ULL;
+    b->last_src_esi = 0u;
+    b->last_src_esi_ok = 0u;
+    memset(b->iat_ring_ms, 0, sizeof(b->iat_ring_ms));
+    b->iat_ring_idx = 0u;
+    b->iat_ring_cnt = 0u;
+    b->steady_cnt = 0u;
+    b->peak_iat_ratio_q8 = 0u;
+    b->peak_iat_ts_ms = 0ULL;
     if (is_small) {
         memset(hist, 0, sizeof(swfec_small_slot_t) * SWFEC_RING_SLOTS);
         memset(rows, 0, sizeof(swfec_small_row_t) * SWFEC_MAX_ROWS_SMALL);
@@ -1407,17 +1712,63 @@ static void reset_single_bucket(swfec_dec_bucket_t *b, int is_small, void *hist,
 }
 
 static int dec_sid_is_retired(const swfec_decoder_t *dec, uint32_t sid) {
-    if (sid == 0u) return 1;
-    for (uint32_t i = 0; i < SWFEC_RETIRED_SIDS_CAP; ++i) {
-        if (dec->retired_sids[i] == sid) return 1;
-    }
-    return 0;
+    return swfec_sid_ring_contains(&dec->retired_ring, sid);
 }
 
 static void dec_record_retired_sid(swfec_decoder_t *dec, uint32_t sid) {
-    if (sid == 0u || dec_sid_is_retired(dec, sid)) return;
-    dec->retired_sids[dec->retired_sids_idx] = sid;
-    dec->retired_sids_idx = (uint8_t)((dec->retired_sids_idx + 1u) % SWFEC_RETIRED_SIDS_CAP);
+    swfec_sid_ring_record(&dec->retired_ring, sid);
+}
+
+static void dec_small_track_iat(swfec_dec_bucket_t *b, uint32_t esi, uint64_t now_ms, uint64_t prev_any_src_rx_ms) {
+    int contig = (b->last_src_esi_ok && esi == b->last_src_esi + 1u);
+    b->last_src_esi = esi;
+    b->last_src_esi_ok = 1u;
+    if (b->last_src_rx_ms == 0ULL || now_ms < b->last_src_rx_ms) {
+        b->last_src_rx_ms = now_ms;
+        return;
+    }
+    uint64_t dt = now_ms - b->last_src_rx_ms;
+    b->last_src_rx_ms = now_ms;
+    /* Require contiguous Small ESI AND full-link stall (no Large pkt arrived in between)
+     * so 321..739B packets routed to large_b never trigger false pre-fade on calm links. */
+    if (!contig) {
+        return;
+    }
+    if (dt > 100ULL) {
+        b->steady_cnt = 0u;
+        return;
+    }
+    int link_stalled = (prev_any_src_rx_ms > 0ULL && now_ms >= prev_any_src_rx_ms &&
+                        (now_ms - prev_any_src_rx_ms) >= 35ULL);
+    if (link_stalled && b->steady_cnt >= 8u && dt >= 35ULL && dt <= 120ULL && b->iat_ring_cnt >= 8u) {
+        uint16_t tmp[SWFEC_IAT_RING_CAP];
+        uint8_t cnt = b->iat_ring_cnt;
+        for (uint8_t i = 0; i < cnt; ++i) tmp[i] = b->iat_ring_ms[i];
+        for (uint8_t i = 1; i < cnt; ++i) {
+            uint16_t key = tmp[i];
+            int j = (int)i - 1;
+            while (j >= 0 && tmp[j] > key) {
+                tmp[j + 1] = tmp[j];
+                j--;
+            }
+            tmp[j + 1] = key;
+        }
+        uint16_t med = tmp[cnt / 2u];
+        if (med >= 5u && med <= 35u) {
+            uint32_t ratio_q8 = (uint32_t)((dt * 256ULL) / (uint64_t)med);
+            if (ratio_q8 >= 896u) {
+                if (ratio_q8 > 65535u) ratio_q8 = 65535u;
+                b->peak_iat_ratio_q8 = (uint16_t)ratio_q8;
+                b->peak_iat_ts_ms = now_ms;
+            }
+        }
+    }
+    if (dt >= 2ULL && dt <= 45ULL) {
+        b->iat_ring_ms[b->iat_ring_idx] = (uint16_t)dt;
+        b->iat_ring_idx = (uint8_t)((b->iat_ring_idx + 1u) % SWFEC_IAT_RING_CAP);
+        if (b->iat_ring_cnt < SWFEC_IAT_RING_CAP) b->iat_ring_cnt++;
+        if (b->steady_cnt < 32u) b->steady_cnt++;
+    }
 }
 
 /* Unified session-epoch guard for all 4 packet types.
@@ -1496,14 +1847,41 @@ int swfec_decode_packet(
         dec->last_peer_w = clamp_w(h.u8_b);
         dec->peer_echo_owd_delta_us = get_be32(body + 8);
         dec->peer_rx_loss_events = get_be32(body + 12);
-        dec->peer_has_ext = (h.body_len == SWFEC_BEACON_EXT_SIZE) ? 1u : 0u;
-        if (dec->peer_has_ext) {
+        if (h.body_len == SWFEC_BEACON_V3_SIZE) {
+            dec->peer_has_ext = 1u;
+            dec->peer_has_v3 = 1u;
             dec->peer_s_base = get_be32(body + 16);
             dec->peer_s_gap = get_be16(body + 20);
             dec->peer_s_raw = get_be16(body + 22);
             dec->peer_l_base = get_be32(body + 24);
             dec->peer_l_gap = get_be16(body + 28);
             dec->peer_l_raw = get_be16(body + 30);
+            dec->peer_s_sack_base = get_be32(body + 32);
+            dec->peer_s_sack_mask = get_be64(body + 36);
+            dec->peer_l_sack_base = get_be32(body + 44);
+            dec->peer_l_sack_mask = get_be64(body + 48);
+            dec->peer_small_iat_ratio_q8 = get_be16(body + 56);
+            dec->peer_v3_flags = get_be16(body + 58);
+        } else if (h.body_len == SWFEC_BEACON_EXT_SIZE) {
+            dec->peer_has_ext = 1u;
+            dec->peer_has_v3 = 0u;
+            dec->peer_s_base = get_be32(body + 16);
+            dec->peer_s_gap = get_be16(body + 20);
+            dec->peer_s_raw = get_be16(body + 22);
+            dec->peer_l_base = get_be32(body + 24);
+            dec->peer_l_gap = get_be16(body + 28);
+            dec->peer_l_raw = get_be16(body + 30);
+            dec->peer_s_sack_base = dec->peer_l_sack_base = 0u;
+            dec->peer_s_sack_mask = dec->peer_l_sack_mask = 0ULL;
+            dec->peer_small_iat_ratio_q8 = 0u;
+            dec->peer_v3_flags = 0u;
+        } else {
+            dec->peer_has_ext = 0u;
+            dec->peer_has_v3 = 0u;
+            dec->peer_s_sack_base = dec->peer_l_sack_base = 0u;
+            dec->peer_s_sack_mask = dec->peer_l_sack_mask = 0ULL;
+            dec->peer_small_iat_ratio_q8 = 0u;
+            dec->peer_v3_flags = 0u;
         }
         if (owd_opt) {
             owd_tracker_add(owd_opt, get_be64(body), rx_us);
@@ -1555,8 +1933,8 @@ int swfec_decode_packet(
                 if (!b->raw_started) b->raw_checked_esi = esi;
                 bitmap_mark(&b->raw_started, &b->raw_max_esi, b->raw_bits, esi);
                 uint32_t rg = (now_ms < b->reo_until_ms) ? 3u : 1u;
-                if (b->raw_max_esi + 1u >= rg) {
-                    uint32_t lim = b->raw_max_esi + 1u - rg;
+                if ((uint64_t)b->raw_max_esi + 1ULL >= (uint64_t)rg) {
+                    uint32_t lim = (uint32_t)(((uint64_t)b->raw_max_esi + 1ULL) - (uint64_t)rg);
                     if (b->raw_checked_esi < b->win_base_esi) b->raw_checked_esi = b->win_base_esi;
                     if (lim > b->raw_checked_esi && (lim - b->raw_checked_esi) > 64u) {
                         uint32_t skip = (lim - b->raw_checked_esi) - 64u;
@@ -1570,6 +1948,11 @@ int swfec_decode_packet(
                         b->raw_checked_esi++;
                     }
                 }
+            }
+            {
+                uint64_t prev_any = dec->last_any_src_rx_ms;
+                dec->last_any_src_rx_ms = now_ms;
+                if (is_small) dec_small_track_iat(b, esi, now_ms, prev_any);
             }
             b->last_rx_ms = now_ms;
             dec->last_rx_ms = now_ms;
@@ -1631,8 +2014,8 @@ int swfec_decode_packet(
             if (!b->raw_started) b->raw_checked_esi = esi;
             bitmap_mark(&b->raw_started, &b->raw_max_esi, b->raw_bits, esi);
             uint32_t rg = (now_ms < b->reo_until_ms) ? 3u : 1u;
-            if (b->raw_max_esi + 1u >= rg) {
-                uint32_t lim = b->raw_max_esi + 1u - rg;
+            if ((uint64_t)b->raw_max_esi + 1ULL >= (uint64_t)rg) {
+                uint32_t lim = (uint32_t)(((uint64_t)b->raw_max_esi + 1ULL) - (uint64_t)rg);
                 if (b->raw_checked_esi < b->win_base_esi) b->raw_checked_esi = b->win_base_esi;
                 if (lim > b->raw_checked_esi && (lim - b->raw_checked_esi) > 64u) {
                     uint32_t skip = (lim - b->raw_checked_esi) - 64u;
@@ -1646,6 +2029,11 @@ int swfec_decode_packet(
                     b->raw_checked_esi++;
                 }
             }
+        }
+        {
+            uint64_t prev_any = dec->last_any_src_rx_ms;
+            dec->last_any_src_rx_ms = now_ms;
+            if (is_small) dec_small_track_iat(b, esi, now_ms, prev_any);
         }
         b->last_rx_ms = now_ms;
         dec->last_rx_ms = now_ms;
@@ -1704,6 +2092,11 @@ int swfec_decode_packet(
             b->resync_streak = 0u;
         }
         dec->stats.rx_rep++;
+        dec->stats.dec_sum_rep_span += (uint64_t)win_len;
+        dec->stats.dec_rep_span_samples++;
+        if ((uint64_t)win_len > dec->stats.dec_max_rep_span) {
+            dec->stats.dec_max_rep_span = (uint64_t)win_len;
+        }
         if (b->started && b->last_rx_ms > 0ULL && now_ms > b->last_rx_ms && (now_ms - b->last_rx_ms) > dec->expiry_ms) {
             tick_bucket(b, is_small, &dec->stats, dec->expiry_ms, now_ms);
         }

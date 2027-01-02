@@ -35,6 +35,7 @@ static inline void sock_close(sock_t s) { closesocket(s); }
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/random.h>
 #include <sys/resource.h>
@@ -43,6 +44,18 @@ static inline void sock_close(sock_t s) { closesocket(s); }
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/net_tstamp.h>
+#include <linux/pkt_sched.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
+#ifndef SO_TXTIME
+#define SO_TXTIME 61
+#endif
+#ifndef SCM_TXTIME
+#define SCM_TXTIME SO_TXTIME
+#endif
+#endif
 typedef int sock_t;
 typedef socklen_t socklen_compat_t;
 #define INVALID_SOCK_VAL (-1)
@@ -61,10 +74,13 @@ static inline void sock_close(sock_t s) { close(s); }
 #define MAX_AUTH_PEERS           16
 #define SERVER_RETIRED_SIDS_CAP  256u
 #define PEER_BEACON_IDLE_MS      15000ULL
-#define REPAIR_Q_CAP             64
+#define REPAIR_Q_CAP             256
 #define RX_BATCH_MAX             32
 #define RX_BUF_CAP               2048u
 #define TX_BATCH_MAX             32
+#define STAYWIRE_VERSION_STR     "0.3.0"
+#define TXTIME_MIN_LEAD_NS       300000ULL
+#define BEACON_GAP_COOLDOWN_US   25000ULL
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
@@ -81,10 +97,11 @@ static void print_usage(FILE *out, const char *prog) {
             "  --upstream <ip:port>          Upstream UDP target (server)\n"
             "  --psk-hex <64-hex-chars>      32-byte pre-shared key in hex\n"
             "  --psk-file <path>             Path to 32-byte raw or 64-hex-char PSK file\n"
-            "  --repair-delay-ms <0..50>     Literal repair stagger in ms (default: 7)\n"
+            "  --repair-delay-ms <0..50>     Repair stagger in ms (default: 7; Tier 0 <=320B uses ~5ms when >=7)\n"
             "  --window <1..64>              Sliding coding window size (default: 8)\n"
             "  --expiry-ms <ms>              Decoder row expiry in ms (default: 80)\n"
             "  --beacon-hz <0..1000>         OWD feedback beacon rate in Hz (default: 10)\n"
+            "  --txtime-fq                   Linux SO_TXTIME pacing via sch_fq (CLOCK_MONOTONIC; falls back if non-fq)\n"
             "  --stats-bind <ip:port>        Optional read-only loopback 127.0.0.0/8 JSON stats socket\n"
             "  --ready-stdout                Emit one JSON readiness line to stdout\n"
             "  -h, --help                    Show this help message\n",
@@ -259,6 +276,11 @@ static sock_t make_udp_socket(void) {
         sock_close(s);
         return INVALID_SOCK_VAL;
     }
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) != 0) {
+        sock_close(s);
+        return INVALID_SOCK_VAL;
+    }
 #endif
     return s;
 }
@@ -408,6 +430,140 @@ static int recv_udp_batch(sock_t s, rx_batch_t *b, int max_pkts) {
 #endif
 }
 
+#ifdef __linux__
+static uint64_t linux_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int linux_check_egress_qdisc_fq(const struct sockaddr_in *peer_opt, char *qdisc_out, size_t qdisc_cap, char *ifname_out, size_t ifname_cap) {
+    if (qdisc_out && qdisc_cap > 0u) qdisc_out[0] = '\0';
+    if (ifname_out && ifname_cap > 0u) ifname_out[0] = '\0';
+    int nls = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (nls < 0) return 0;
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 250000;
+    (void)setsockopt(nls, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+
+    /* 1. Resolve egress interface index via RTM_GETROUTE. */
+    struct {
+        struct nlmsghdr nlh;
+        struct rtmsg    rtm;
+        uint8_t         attrs[64];
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+    req.nlh.nlmsg_type = RTM_GETROUTE;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST;
+    req.nlh.nlmsg_seq = 1u;
+    req.rtm.rtm_family = AF_INET;
+    if (peer_opt && peer_opt->sin_addr.s_addr != htonl(INADDR_ANY)) {
+        struct rtattr *rta = (struct rtattr *)req.attrs;
+        rta->rta_type = RTA_DST;
+        rta->rta_len = (unsigned short)RTA_LENGTH(4);
+        memcpy(RTA_DATA(rta), &peer_opt->sin_addr.s_addr, 4);
+        req.rtm.rtm_dst_len = 32;
+        req.nlh.nlmsg_len = NLMSG_ALIGN(req.nlh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+    } else {
+        req.nlh.nlmsg_flags |= NLM_F_DUMP;
+        req.rtm.rtm_table = RT_TABLE_MAIN;
+    }
+    int oif = 0;
+    if (send(nls, &req, req.nlh.nlmsg_len, 0) > 0) {
+        uint8_t rbuf[8192];
+        int rdone = 0;
+        while (!rdone) {
+            ssize_t n = recv(nls, rbuf, sizeof(rbuf), 0);
+            if (n <= 0) break;
+            for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+                if (h->nlmsg_type == NLMSG_ERROR || h->nlmsg_type == NLMSG_DONE) {
+                    rdone = 1;
+                    break;
+                }
+                if (h->nlmsg_type != RTM_NEWROUTE) continue;
+                struct rtmsg *rtm = (struct rtmsg *)NLMSG_DATA(h);
+                if (!peer_opt && (rtm->rtm_dst_len != 0 || rtm->rtm_table != RT_TABLE_MAIN)) continue;
+                int rlen = (int)RTM_PAYLOAD(h);
+                for (struct rtattr *a = RTM_RTA(rtm); RTA_OK(a, rlen); a = RTA_NEXT(a, rlen)) {
+                    if (a->rta_type == RTA_OIF && RTA_PAYLOAD(a) >= sizeof(int)) {
+                        memcpy(&oif, RTA_DATA(a), sizeof(int));
+                        break;
+                    }
+                }
+                if (oif > 0) {
+                    rdone = 1;
+                    break;
+                }
+            }
+            if (!(req.nlh.nlmsg_flags & NLM_F_DUMP)) break;
+        }
+    }
+    if (oif <= 0) {
+        close(nls);
+        return 0;
+    }
+    if (ifname_out && ifname_cap >= IF_NAMESIZE) {
+        (void)if_indextoname((unsigned int)oif, ifname_out);
+    }
+
+    /* 2. Query root qdisc on oif via RTM_GETQDISC dump. */
+    struct {
+        struct nlmsghdr nlh;
+        struct tcmsg    tcm;
+    } qreq;
+    memset(&qreq, 0, sizeof(qreq));
+    qreq.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+    qreq.nlh.nlmsg_type = RTM_GETQDISC;
+    qreq.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    qreq.nlh.nlmsg_seq = 2u;
+    qreq.tcm.tcm_family = AF_UNSPEC;
+    qreq.tcm.tcm_ifindex = oif;
+    if (send(nls, &qreq, qreq.nlh.nlmsg_len, 0) <= 0) {
+        close(nls);
+        return 0;
+    }
+    int found_fq = 0;
+    int done = 0;
+    uint8_t qbuf[16384];
+    while (!done) {
+        ssize_t n = recv(nls, qbuf, sizeof(qbuf), 0);
+        if (n <= 0) break;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)qbuf; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+                done = 1;
+                break;
+            }
+            if (h->nlmsg_type != RTM_NEWQDISC) continue;
+            struct tcmsg *tcm = (struct tcmsg *)NLMSG_DATA(h);
+            if (tcm->tcm_ifindex != oif || tcm->tcm_parent != TC_H_ROOT) continue;
+            int alen = (int)NLMSG_PAYLOAD(h, sizeof(struct tcmsg));
+            for (struct rtattr *a = (struct rtattr *)((uint8_t *)tcm + NLMSG_ALIGN(sizeof(struct tcmsg)));
+                 RTA_OK(a, alen); a = RTA_NEXT(a, alen)) {
+                if (a->rta_type == TCA_KIND) {
+                    const char *kind = (const char *)RTA_DATA(a);
+                    size_t kl = strnlen(kind, (size_t)RTA_PAYLOAD(a));
+                    if (qdisc_out && qdisc_cap > 0u) {
+                        if (kl >= qdisc_cap) kl = qdisc_cap - 1u;
+                        memcpy(qdisc_out, kind, kl);
+                        qdisc_out[kl] = '\0';
+                    }
+                    if (kl == 2u && memcmp(kind, "fq", 2u) == 0) {
+                        found_fq = 1;
+                    }
+                    done = 1;
+                    break;
+                }
+            }
+            if (done) break;
+        }
+    }
+    close(nls);
+    return found_fq;
+}
+#endif
+
 typedef struct tx_batch_s {
 #ifdef __linux__
     sock_t             sock;
@@ -415,6 +571,11 @@ typedef struct tx_batch_s {
     uint8_t            buf[TX_BATCH_MAX][SWFEC_MAX_WIRE];
     size_t             len[TX_BATCH_MAX];
     struct sockaddr_in dst[TX_BATCH_MAX];
+    uint64_t           txtime_ns[TX_BATCH_MAX];
+    union {
+        struct cmsghdr align;
+        uint8_t        raw[CMSG_SPACE(sizeof(uint64_t))];
+    } cmsg_buf[TX_BATCH_MAX];
     uint64_t          *err_cnt[TX_BATCH_MAX];
     struct mmsghdr     msgs[TX_BATCH_MAX];
     struct iovec       iov[TX_BATCH_MAX];
@@ -429,7 +590,18 @@ static void tx_batch_flush(tx_batch_t *txb) {
     sock_t s = txb->sock;
     int total = txb->count;
     int idx = 0;
-    if (s != INVALID_SOCK_VAL && !g_sendmmsg_enosys) {
+    int any_txtime = 0;
+    uint64_t fresh_ns = 0ULL;
+    for (int i = 0; i < total; ++i) {
+        if (txb->txtime_ns[i] != 0ULL) {
+            any_txtime = 1;
+            break;
+        }
+    }
+    if (any_txtime) {
+        fresh_ns = linux_mono_ns();
+    }
+    if (s != INVALID_SOCK_VAL && (!g_sendmmsg_enosys || any_txtime)) {
         for (int i = 0; i < total; ++i) {
             txb->iov[i].iov_base = txb->buf[i];
             txb->iov[i].iov_len = txb->len[i];
@@ -438,6 +610,20 @@ static void tx_batch_flush(tx_batch_t *txb) {
             txb->msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(txb->dst[i]);
             txb->msgs[i].msg_hdr.msg_iov = &txb->iov[i];
             txb->msgs[i].msg_hdr.msg_iovlen = 1;
+            if (txb->txtime_ns[i] != 0ULL) {
+                uint64_t tx_t = txb->txtime_ns[i];
+                if (tx_t < fresh_ns + TXTIME_MIN_LEAD_NS) {
+                    tx_t = fresh_ns + TXTIME_MIN_LEAD_NS;
+                }
+                memset(txb->cmsg_buf[i].raw, 0, sizeof(txb->cmsg_buf[i].raw));
+                txb->msgs[i].msg_hdr.msg_control = txb->cmsg_buf[i].raw;
+                txb->msgs[i].msg_hdr.msg_controllen = sizeof(txb->cmsg_buf[i].raw);
+                struct cmsghdr *cm = CMSG_FIRSTHDR(&txb->msgs[i].msg_hdr);
+                cm->cmsg_level = SOL_SOCKET;
+                cm->cmsg_type = SCM_TXTIME;
+                cm->cmsg_len = CMSG_LEN(sizeof(uint64_t));
+                memcpy(CMSG_DATA(cm), &tx_t, sizeof(uint64_t));
+            }
         }
         while (idx < total) {
             int r;
@@ -452,6 +638,10 @@ static void tx_batch_flush(tx_batch_t *txb) {
                 g_sendmmsg_enosys = 1;
                 break;
             } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                /* Do not fall back to blocking non-cmsg sendto on EAGAIN. */
+                for (; idx < total; ++idx) {
+                    if (txb->err_cnt[idx]) (*txb->err_cnt[idx])++;
+                }
                 break;
             } else {
                 if (txb->err_cnt[idx]) (*txb->err_cnt[idx])++;
@@ -459,18 +649,28 @@ static void tx_batch_flush(tx_batch_t *txb) {
             }
         }
     }
-    for (; idx < total; ++idx) {
-        send_udp(s, txb->buf[idx], txb->len[idx], &txb->dst[idx], txb->err_cnt[idx]);
+    if (g_sendmmsg_enosys && idx < total) {
+        for (; idx < total; ++idx) {
+            if (txb->txtime_ns[idx] == 0ULL) {
+                send_udp(s, txb->buf[idx], txb->len[idx], &txb->dst[idx], txb->err_cnt[idx]);
+            } else if (txb->err_cnt[idx]) {
+                (*txb->err_cnt[idx])++;
+            }
+        }
     }
     txb->count = 0;
     txb->sock = INVALID_SOCK_VAL;
 }
 
-static void tx_batch_push(tx_batch_t *txb, sock_t s, const uint8_t *buf, size_t len, const struct sockaddr_in *dst, uint64_t *err_cnt) {
+static void tx_batch_push_txtime(tx_batch_t *txb, sock_t s, const uint8_t *buf, size_t len, const struct sockaddr_in *dst, uint64_t *err_cnt, uint64_t txtime_ns) {
     if (s == INVALID_SOCK_VAL || !dst || len == 0u) return;
     if (!txb || len > SWFEC_MAX_WIRE) {
         if (txb) tx_batch_flush(txb);
-        send_udp(s, buf, len, dst, err_cnt);
+        if (txtime_ns == 0ULL) {
+            send_udp(s, buf, len, dst, err_cnt);
+        } else if (err_cnt) {
+            (*err_cnt)++;
+        }
         return;
     }
     if (txb->count > 0 && (txb->sock != s || txb->count >= TX_BATCH_MAX)) {
@@ -480,9 +680,14 @@ static void tx_batch_push(tx_batch_t *txb, sock_t s, const uint8_t *buf, size_t 
     memcpy(txb->buf[idx], buf, len);
     txb->len[idx] = len;
     txb->dst[idx] = *dst;
+    txb->txtime_ns[idx] = txtime_ns;
     txb->err_cnt[idx] = err_cnt;
     txb->sock = s;
     txb->count = idx + 1;
+}
+
+static void tx_batch_push(tx_batch_t *txb, sock_t s, const uint8_t *buf, size_t len, const struct sockaddr_in *dst, uint64_t *err_cnt) {
+    tx_batch_push_txtime(txb, s, buf, len, dst, err_cnt, 0ULL);
 }
 #else
 static inline void tx_batch_flush(tx_batch_t *txb) { (void)txb; }
@@ -504,7 +709,7 @@ typedef struct repair_item_s {
 
 static repair_item_t g_repair_q[REPAIR_Q_CAP];
 
-static void repair_q_push(sock_t s, const struct sockaddr_in *dst, const uint8_t *buf, size_t len, uint64_t send_at_us, uint64_t *err_cnt) {
+static void repair_q_push(sock_t s, tx_batch_t *txb, const struct sockaddr_in *dst, const uint8_t *buf, size_t len, uint64_t send_at_us, uint64_t *err_cnt) {
     if (len > SWFEC_MAX_WIRE) return;
     int slot = -1;
     uint64_t earliest = UINT64_MAX;
@@ -514,9 +719,10 @@ static void repair_q_push(sock_t s, const struct sockaddr_in *dst, const uint8_t
         if (g_repair_q[i].send_at_us < earliest) { earliest = g_repair_q[i].send_at_us; earliest_idx = i; }
     }
     if (slot < 0) {
-        /* Queue full: flush earliest immediately rather than dropping repair. */
+        /* Queue full: flush queued sources first, then evict earliest through tx_batch. */
         slot = earliest_idx;
-        send_udp(s, g_repair_q[slot].buf, g_repair_q[slot].len, &g_repair_q[slot].dst, g_repair_q[slot].err_cnt);
+        tx_batch_flush(txb);
+        tx_batch_push(txb, s, g_repair_q[slot].buf, g_repair_q[slot].len, &g_repair_q[slot].dst, g_repair_q[slot].err_cnt);
     }
     g_repair_q[slot].used = 1u;
     g_repair_q[slot].send_at_us = send_at_us;
@@ -593,7 +799,7 @@ typedef struct app_ctx_s {
     owd_tracker_t      client_owd;
     auth_peer_t       *peers[MAX_AUTH_PEERS];
     uint32_t           retired_sids[SERVER_RETIRED_SIDS_CAP];
-    uint16_t           retired_sids_idx;
+    swfec_sid_ring_t   retired_ring;
     swfec_stats_t      retired_enc_stats;
     swfec_stats_t      retired_dec_stats;
     swfec_out_pkt_t    out_pkts[2];
@@ -602,6 +808,8 @@ typedef struct app_ctx_s {
     uint64_t           client_last_beacon_us;
     uint32_t           client_last_fb_sr, client_last_fb_lr;
     uint64_t           now_ms;
+    int                txtime_fq_req;
+    int                txtime_fq_active;
 } app_ctx_t;
 
 static void fold_stats(swfec_stats_t *dst, const swfec_stats_t *src) {
@@ -623,14 +831,40 @@ static void fold_stats(swfec_stats_t *dst, const swfec_stats_t *src) {
     dst->malformed += src->malformed;
     dst->resync_count += src->resync_count;
     dst->send_errors += src->send_errors;
+    dst->enc_sack_excluded += src->enc_sack_excluded;
+    if (src->dec_max_rep_span > dst->dec_max_rep_span) dst->dec_max_rep_span = src->dec_max_rep_span;
+    dst->dec_sum_rep_span += src->dec_sum_rep_span;
+    dst->dec_rep_span_samples += src->dec_rep_span_samples;
+    if (src->dec_max_active_cols > dst->dec_max_active_cols) dst->dec_max_active_cols = src->dec_max_active_cols;
+    dst->dec_sum_row_cols += src->dec_sum_row_cols;
+    dst->dec_row_col_samples += src->dec_row_col_samples;
+    dst->prefade_triggers += src->prefade_triggers;
+}
+
+static uint32_t eff_repair_delay_ms(uint32_t base_delay_ms, uint8_t bucket_id) {
+    if (bucket_id == SWFEC_BUCKET_SMALL && base_delay_ms >= 5u) {
+        uint32_t d = (base_delay_ms > 2u) ? (base_delay_ms - 2u) : 0u;
+        return (d < 5u) ? 5u : d;
+    }
+    return base_delay_ms;
 }
 
 static void emit_encoded(app_ctx_t *app, swfec_encoder_t *enc, const struct sockaddr_in *dst, const uint8_t *payload, size_t len, uint64_t now_u) {
     int n = swfec_encode_packet(enc, payload, len, app->now_ms, app->out_pkts, 2);
-    uint32_t delay_ms = app->repair_delay_ms;
     for (int i = 0; i < n; ++i) {
+        uint32_t delay_ms = eff_repair_delay_ms(app->repair_delay_ms, app->out_pkts[i].bucket_id);
         if (app->out_pkts[i].is_repair && delay_ms > 0u) {
-            repair_q_push(app->tun_sock, dst, app->out_pkts[i].buf, app->out_pkts[i].len,
+#ifdef __linux__
+            if (app->txtime_fq_active) {
+                uint64_t d_ns = (uint64_t)delay_ms * 1000000ULL;
+                if (d_ns < TXTIME_MIN_LEAD_NS) d_ns = TXTIME_MIN_LEAD_NS;
+                uint64_t tx_t = linux_mono_ns() + d_ns;
+                tx_batch_push_txtime(&app->tx_batch, app->tun_sock, app->out_pkts[i].buf,
+                                     app->out_pkts[i].len, dst, &enc->stats.send_errors, tx_t);
+                continue;
+            }
+#endif
+            repair_q_push(app->tun_sock, &app->tx_batch, dst, app->out_pkts[i].buf, app->out_pkts[i].len,
                           now_u + (uint64_t)delay_ms * 1000ULL, &enc->stats.send_errors);
         } else {
             tx_batch_push(&app->tx_batch, app->tun_sock, app->out_pkts[i].buf, app->out_pkts[i].len, dst, &enc->stats.send_errors);
@@ -666,9 +900,9 @@ static void maybe_send_beacon(
         return;
     }
     int gap = (dec->small_b.raw_loss_cnt != *lsr || dec->large_b.raw_loss_cnt != *llr);
-    if (!periodic && !(gap && (*last_us == 0ULL || t_us >= *last_us + 25000ULL))) return;
-    uint8_t bbuf[SWFEC_HDR_SIZE + SWFEC_BEACON_EXT_SIZE];
-    size_t blen = swfec_encode_beacon_ext(enc, dec, ++(*bseq), t_us, echo_us, app->now_ms, bbuf, sizeof(bbuf));
+    if (!periodic && !(gap && (*last_us == 0ULL || t_us >= *last_us + BEACON_GAP_COOLDOWN_US))) return;
+    uint8_t bbuf[SWFEC_HDR_SIZE + SWFEC_BEACON_V3_SIZE];
+    size_t blen = swfec_encode_beacon_v3(enc, dec, ++(*bseq), t_us, echo_us, app->now_ms, bbuf, sizeof(bbuf));
     if (blen > 0u) tx_batch_push(&app->tx_batch, app->tun_sock, bbuf, blen, dst, &enc->stats.send_errors);
     *last_us = t_us;
     *lsr = dec->small_b.raw_loss_cnt;
@@ -693,17 +927,11 @@ static void on_delivered(const uint8_t *payload, size_t len, void *ctx_ptr) {
 }
 
 static int server_sid_is_retired(const app_ctx_t *app, uint32_t sid) {
-    if (sid == 0u) return 1;
-    for (uint32_t i = 0; i < SERVER_RETIRED_SIDS_CAP; ++i) {
-        if (app->retired_sids[i] == sid) return 1;
-    }
-    return 0;
+    return swfec_sid_ring_contains(&app->retired_ring, sid);
 }
 
 static void server_record_retired_sid(app_ctx_t *app, uint32_t sid) {
-    if (sid == 0u || server_sid_is_retired(app, sid)) return;
-    app->retired_sids[app->retired_sids_idx] = sid;
-    app->retired_sids_idx = (uint16_t)((app->retired_sids_idx + 1u) % SERVER_RETIRED_SIDS_CAP);
+    swfec_sid_ring_record(&app->retired_ring, sid);
 }
 
 static auth_peer_t *server_get_peer(app_ctx_t *app, const struct sockaddr_in *src, const swfec_hdr_info_t *h) {
@@ -768,6 +996,7 @@ static auth_peer_t *server_get_peer(app_ctx_t *app, const struct sockaddr_in *sr
     }
     p->last_seen_ms = app->now_ms;
     swfec_encoder_init(&p->enc, app->default_mode, app->default_window_w, app->psk_s2c);
+    swfec_encoder_set_max_age_ms(&p->enc, app->default_expiry_ms * 2ULL);
     swfec_encoder_set_session_id(&p->enc, sid);
     swfec_encoder_seed_rng(&p->enc, rseed);
     swfec_decoder_init(&p->dec, app->default_window_w, app->default_expiry_ms, app->psk_c2s);
@@ -824,13 +1053,16 @@ static void format_stats_json(const app_ctx_t *app, char *out, size_t out_cap) {
 
     snprintf(
         out, out_cap,
-        "{\"role\":\"%s\",\"mode\":\"%s\",\"effective_mode\":\"%s\",\"window_w\":%u,"
-        "\"repair_delay_ms\":%u,\"active_peers\":%d,"
+        "{\"version\":\"" STAYWIRE_VERSION_STR "\",\"role\":\"%s\",\"mode\":\"%s\",\"effective_mode\":\"%s\",\"window_w\":%u,"
+        "\"repair_delay_ms\":%u,\"txtime_fq_active\":%d,\"active_peers\":%d,"
         "\"ul_owd_delta_ms\":%.3f,\"dl_owd_delta_ms\":%.3f,\"owd_p50_ms\":%.3f,\"owd_p95_ms\":%.3f,"
         "\"tx_src\":%llu,\"tx_rep\":%llu,\"tx_small_src\":%llu,\"tx_small_rep\":%llu,"
         "\"tx_large_src\":%llu,\"tx_large_rep\":%llu,\"rx_src\":%llu,\"rx_rep\":%llu,"
         "\"rx_dup_dropped\":%llu,\"delivered\":%llu,\"recovered\":%llu,"
         "\"expired_unrecovered\":%llu,\"oversize_passthrough\":%llu,"
+        "\"enc_sack_excluded\":%llu,\"dec_max_rep_span\":%llu,\"dec_sum_rep_span\":%llu,"
+        "\"dec_rep_span_samples\":%llu,\"dec_max_active_cols\":%llu,\"dec_sum_row_cols\":%llu,"
+        "\"dec_row_col_samples\":%llu,\"prefade_triggers\":%llu,"
         "\"auth_errors\":%llu,\"malformed\":%llu,\"resync_count\":%llu,"
         "\"send_errors\":%llu,\"rss_kb\":%llu,\"active_peer_ips\":[%s]}",
         app->is_server ? "server" : "client",
@@ -838,6 +1070,7 @@ static void format_stats_json(const app_ctx_t *app, char *out, size_t out_cap) {
         swfec_mode_name(eff_mode),
         win_w,
         app->repair_delay_ms,
+        app->txtime_fq_active,
         active_peers,
         ul_delta, dl_delta, p50, p95,
         (unsigned long long)enc_st.tx_src,
@@ -853,6 +1086,14 @@ static void format_stats_json(const app_ctx_t *app, char *out, size_t out_cap) {
         (unsigned long long)dec_st.recovered,
         (unsigned long long)dec_st.expired_unrecovered,
         (unsigned long long)enc_st.oversize_passthrough,
+        (unsigned long long)enc_st.enc_sack_excluded,
+        (unsigned long long)dec_st.dec_max_rep_span,
+        (unsigned long long)dec_st.dec_sum_rep_span,
+        (unsigned long long)dec_st.dec_rep_span_samples,
+        (unsigned long long)dec_st.dec_max_active_cols,
+        (unsigned long long)dec_st.dec_sum_row_cols,
+        (unsigned long long)dec_st.dec_row_col_samples,
+        (unsigned long long)enc_st.prefade_triggers,
         (unsigned long long)dec_st.auth_errors,
         (unsigned long long)dec_st.malformed,
         (unsigned long long)dec_st.resync_count,
@@ -863,7 +1104,7 @@ static void format_stats_json(const app_ctx_t *app, char *out, size_t out_cap) {
 }
 
 static void handle_stats_cmd(app_ctx_t *app, char *cmd, const struct sockaddr_in *from) {
-    char reply[2048];
+    char reply[3072];
     while (*cmd == ' ' || *cmd == '\t') cmd++;
     size_t clen = strlen(cmd);
     while (clen > 0 && (cmd[clen - 1] == '\n' || cmd[clen - 1] == '\r' || cmd[clen - 1] == ' ')) cmd[--clen] = '\0';
@@ -889,6 +1130,7 @@ int main(int argc, char **argv) {
     uint64_t expiry_ms = 80u;
     uint32_t repair_delay_ms = 7u;
     uint32_t beacon_hz = 10u;
+    int txtime_fq_req = 0;
     int ready_stdout = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -934,6 +1176,7 @@ int main(int argc, char **argv) {
             }
             beacon_hz = (uint32_t)tmp;
         }
+        else if (strcmp(argv[i], "--txtime-fq") == 0) txtime_fq_req = 1;
         else if (strcmp(argv[i], "--ready-stdout") == 0) ready_stdout = 1;
         else {
             fprintf(stderr, "unknown or incomplete arg: %s\n", argv[i]);
@@ -970,6 +1213,8 @@ int main(int argc, char **argv) {
     app.default_window_w = window_w;
     app.default_expiry_ms = expiry_ms;
     app.repair_delay_ms = repair_delay_ms;
+    app.txtime_fq_req = txtime_fq_req;
+    swfec_sid_ring_init(&app.retired_ring, app.retired_sids, SERVER_RETIRED_SIDS_CAP);
 
     uint8_t master_psk[SWFEC_PSK_LEN];
     if (psk_file) {
@@ -995,11 +1240,44 @@ int main(int argc, char **argv) {
     int exit_code = 0;
 #ifdef _WIN32
     int wsa_started = 0;
+    HMODULE winmm_mod = NULL;
+    typedef UINT (WINAPI *time_period_fn)(UINT);
+    time_period_fn p_time_end = NULL;
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { exit_code = 1; goto cleanup; }
     wsa_started = 1;
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    winmm_mod = LoadLibraryA("winmm.dll");
+    if (winmm_mod) {
+        time_period_fn p_time_begin = (time_period_fn)(uintptr_t)GetProcAddress(winmm_mod, "timeBeginPeriod");
+        p_time_end = (time_period_fn)(uintptr_t)GetProcAddress(winmm_mod, "timeEndPeriod");
+        if (p_time_begin) {
+            if (p_time_begin(1u) != 0u) p_time_end = NULL;
+        } else {
+            p_time_end = NULL;
+        }
+    }
+    {
+        /* Opt out of Windows 11 windowless process timer-resolution throttling. */
+        typedef struct sw_power_throttling_s {
+            ULONG Version;
+            ULONG ControlMask;
+            ULONG StateMask;
+        } sw_power_throttling_t;
+        typedef BOOL (WINAPI *set_proc_info_fn)(HANDLE, int, LPVOID, DWORD);
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            set_proc_info_fn p_spi = (set_proc_info_fn)(uintptr_t)GetProcAddress(k32, "SetProcessInformation");
+            if (p_spi) {
+                sw_power_throttling_t pts;
+                pts.Version = 1u;
+                pts.ControlMask = 0x4u; /* PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION */
+                pts.StateMask = 0u;
+                (void)p_spi(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pts, (DWORD)sizeof(pts));
+            }
+        }
+    }
 #endif
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -1045,6 +1323,7 @@ int main(int argc, char **argv) {
         app.client_dec = (swfec_decoder_t *)calloc(1, sizeof(swfec_decoder_t));
         if (!app.client_enc || !app.client_dec) { exit_code = 1; goto cleanup; }
         swfec_encoder_init(app.client_enc, mode, window_w, app.psk_c2s);
+        swfec_encoder_set_max_age_ms(app.client_enc, expiry_ms * 2ULL);
         uint32_t sid = crypto_nonzero_u32();
         uint32_t rseed = crypto_nonzero_u32();
         if (sid == 0u || rseed == 0u) {
@@ -1086,13 +1365,38 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (app.txtime_fq_req) {
+#ifdef __linux__
+        char qdisc_name[64];
+        char ifname[IF_NAMESIZE];
+        const struct sockaddr_in *probe_dst = app.is_server ? NULL : &app.peer_addr;
+        int is_fq = linux_check_egress_qdisc_fq(probe_dst, qdisc_name, sizeof(qdisc_name), ifname, sizeof(ifname));
+        if (!is_fq) {
+            fprintf(stderr, "txtime-fq disabled: egress %s root qdisc is '%s' (expected 'fq'); falling back to userspace repair_q\n",
+                    ifname[0] ? ifname : "dev", qdisc_name[0] ? qdisc_name : "unknown");
+        } else {
+            struct sock_txtime txcfg;
+            memset(&txcfg, 0, sizeof(txcfg));
+            txcfg.clockid = CLOCK_MONOTONIC;
+            txcfg.flags = 0u; /* SOF_TXTIME_DEADLINE_MODE=0, SOF_TXTIME_REPORT_ERRORS=0 */
+            if (setsockopt(app.tun_sock, SOL_SOCKET, SO_TXTIME, &txcfg, (socklen_t)sizeof(txcfg)) == 0) {
+                app.txtime_fq_active = 1;
+            } else {
+                fprintf(stderr, "txtime-fq disabled: setsockopt(SO_TXTIME) failed (errno=%d); falling back to userspace repair_q\n", errno);
+            }
+        }
+#else
+        fprintf(stderr, "txtime-fq disabled: Linux-only flag; using userspace repair_q\n");
+#endif
+    }
+
     if (ready_stdout) {
         struct sockaddr_in b;
         socklen_compat_t bl = (socklen_compat_t)sizeof(b);
         sock_t rs = app.is_server ? app.tun_sock : app.local_sock;
         getsockname(rs, (struct sockaddr *)&b, &bl);
-        printf("{\"ready\":true,\"port\":%u,\"mode\":\"%s\",\"window_w\":%u,\"repair_delay_ms\":%u}\n",
-               (unsigned)ntohs(b.sin_port), swfec_mode_name(mode), window_w, repair_delay_ms);
+        printf("{\"ready\":true,\"version\":\"" STAYWIRE_VERSION_STR "\",\"port\":%u,\"mode\":\"%s\",\"window_w\":%u,\"repair_delay_ms\":%u,\"txtime_fq_active\":%d}\n",
+               (unsigned)ntohs(b.sin_port), swfec_mode_name(mode), window_w, repair_delay_ms, app.txtime_fq_active);
         fflush(stdout);
     }
 
@@ -1107,6 +1411,7 @@ int main(int argc, char **argv) {
         uint64_t next_rep_us = repair_q_drain(app.tun_sock, &app.tx_batch, t_now_us);
 
         if (beacon_interval_us > 0ULL && t_now_us >= next_beacon_us) {
+            uint64_t next_due = t_now_us + beacon_interval_us;
             if (app.is_server) {
                 for (int i = 0; i < MAX_AUTH_PEERS; ++i) {
                     auth_peer_t *p = app.peers[i];
@@ -1115,15 +1420,21 @@ int main(int argc, char **argv) {
                         maybe_send_beacon(&app, &p->enc, &p->dec, &p->owd, &p->peer_addr,
                                           &p->last_beacon_us, &p->last_fb_sr, &p->last_fb_lr,
                                           &p->beacon_seq, t_now_us, beacon_interval_us);
+                        uint64_t p_due = p->last_beacon_us + beacon_interval_us;
+                        if (p->last_beacon_us > 0ULL && p_due > t_now_us && p_due < next_due) next_due = p_due;
                     }
                 }
             } else if (app.has_peer) {
                 maybe_send_beacon(&app, app.client_enc, app.client_dec, &app.client_owd, &app.peer_addr,
                                   &app.client_last_beacon_us, &app.client_last_fb_sr, &app.client_last_fb_lr,
                                   &beacon_seq, t_now_us, beacon_interval_us);
+                if (app.client_last_beacon_us > 0ULL) {
+                    uint64_t c_due = app.client_last_beacon_us + beacon_interval_us;
+                    if (c_due > t_now_us && c_due < next_due) next_due = c_due;
+                }
             }
             tx_batch_flush(&app.tx_batch);
-            next_beacon_us = t_now_us + beacon_interval_us;
+            next_beacon_us = next_due;
         }
 
         if (app.is_server) {
@@ -1341,6 +1652,8 @@ cleanup:
     swfec_secure_zero(app.k_mask, sizeof(app.k_mask));
     swfec_secure_zero(app.k_mac, sizeof(app.k_mac));
 #ifdef _WIN32
+    if (p_time_end) p_time_end(1u);
+    if (winmm_mod) FreeLibrary(winmm_mod);
     if (wsa_started) WSACleanup();
 #endif
     return exit_code;

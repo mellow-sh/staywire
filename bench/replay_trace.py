@@ -20,7 +20,7 @@ import run_netns_bench as rb  # noqa: E402
 TRACE_TAP_CODE = r"""
 import bisect, heapq, json, select, signal, socket, sys, time
 
-vni, vn, ip_g, ip_s, mac_vni, mac_vc, mac_vn, mac_vs, trace_path = sys.argv[1:10]
+vni, vn, ip_g, ip_s, mac_vni, mac_vc, mac_vn, mac_vs, trace_path, t0_file = sys.argv[1:11]
 
 doc = json.load(open(trace_path, "r", encoding="utf-8"))
 base_owd = float(doc["summary"]["base_owd_ms"])
@@ -121,6 +121,19 @@ rev_heap = []
 seq_ctr = 0
 stats = {"fwd_in": 0, "fwd_drop": 0, "fwd_out": 0, "rev_in": 0, "rev_out": 0}
 
+def maybe_load_t0():
+    global t0
+    if t0 is not None:
+        return t0
+    try:
+        with open(t0_file, "r", encoding="utf-8") as tf:
+            s = tf.read().strip()
+        if s:
+            t0 = int(s) / 1e9
+    except OSError:
+        pass
+    return t0
+
 while not stop:
     now = time.monotonic()
     timeout = 0.005
@@ -130,6 +143,7 @@ while not stop:
         timeout = min(timeout, max(0.0, rev_heap[0][0] - now))
     r, _, _ = select.select([s_vni, s_vn], [], [], timeout)
     now = time.monotonic()
+    cur_t0 = maybe_load_t0()
     if s_vni in r:
         while True:
             try:
@@ -140,17 +154,15 @@ while not stop:
                 continue
             if frame[26:30] != bi_g or frame[30:34] != bi_s:
                 continue
-            if t0 is None:
-                if len(frame) >= 104:
-                    t0 = now
-                else:
-                    try:
-                        s_vn.send(rewrite_eth(frame, b_vn, b_vs))
-                        stats["fwd_out"] += 1
-                    except OSError:
-                        pass
-                    continue
-            el = now - t0
+            cur_t0 = maybe_load_t0()
+            if cur_t0 is None:
+                try:
+                    s_vn.send(rewrite_eth(frame, b_vn, b_vs))
+                    stats["fwd_out"] += 1
+                except OSError:
+                    pass
+                continue
+            el = max(0.0, now - cur_t0)
             idx = slot_for(el)
             stats["fwd_in"] += 1
             if in_blackout(el):
@@ -169,13 +181,14 @@ while not stop:
                 continue
             if frame[26:30] != bi_s or frame[30:34] != bi_g:
                 continue
-            if t0 is None:
+            cur_t0 = maybe_load_t0()
+            if cur_t0 is None:
                 owd = base_owd / 1000.0
                 seq_ctr += 1
                 heapq.heappush(rev_heap, (now + owd, seq_ctr, rewrite_eth(frame, b_vni, b_vc)))
                 stats["rev_in"] += 1
                 continue
-            el = now - t0
+            el = max(0.0, now - cur_t0)
             idx = slot_for(el)
             stats["rev_in"] += 1
             owd = dl_fill[idx] if idx >= 0 else (base_owd / 1000.0)
@@ -203,7 +216,7 @@ print(json.dumps(stats), flush=True)
 TRACE_SEND_CODE = r"""
 import json, secrets, socket, struct, sys, time, zlib
 
-script_dir, target, trace_path, out_path, max_dur_s = sys.argv[1:6]
+script_dir, target, trace_path, out_path, max_dur_s, t0_file = sys.argv[1:7]
 sys.path.insert(0, script_dir)
 import bimodal_probe as bp
 
@@ -229,6 +242,10 @@ total_payload_bytes = sum(ev[1] for ev in events)
 send_errors = 0
 
 start_ns = time.monotonic_ns()
+with open(t0_file + ".tmp", "w", encoding="utf-8") as tf:
+    tf.write(str(start_ns))
+import os as _os
+_os.replace(t0_file + ".tmp", t0_file)
 for seq, (off_ns, plen, pcls) in enumerate(events):
     target_ns = start_ns + off_ns
     while True:
@@ -337,20 +354,28 @@ def main():
             recv_json = os.path.join(priv_dir, f"{tag}_recv.json")
             send_json = os.path.join(priv_dir, f"{tag}_send.json")
             recv_cfg = os.path.join(priv_dir, f"{tag}_rcfg.json")
+            t0_file = os.path.join(priv_dir, f"{tag}_t0.txt")
             tap_log = os.path.join(log_dir, f"{tag}_tap.log")
             srv_log = os.path.join(log_dir, f"{tag}_srv.log")
             cli_log = os.path.join(log_dir, f"{tag}_cli.log")
             psk_hex = secrets.token_hex(32)
+            cli_stats_port = 14001
+            srv_stats_port = 14002
             srv_cmd, cli_cmd, target = w.build_tunnel_cmds(c, psk_hex)
+            if c["kind"] == "staywire":
+                srv_cmd = srv_cmd + ["--stats-bind", f"127.0.0.1:{srv_stats_port}"]
+                cli_cmd = cli_cmd + ["--stats-bind", f"127.0.0.1:{cli_stats_port}"]
             rb.write_json(recv_cfg, {"role": "recv", "bind": "0.0.0.0:5000", "out": recv_json})
 
             tap_p = recv_p = send_p = tun_s = tun_c = None
+            sw_cli_stats = {}
+            sw_srv_stats = {}
             try:
                 tap_p = w.spawn_in(w.ns_n, [
                     "python3", "-c", TRACE_TAP_CODE,
                     w.vni, w.vn, w.ip_g, w.ip_s,
                     w.macs[w.vni], w.macs[w.vc], w.macs[w.vn], w.macs[w.vs],
-                    trace_json,
+                    trace_json, t0_file,
                 ], log_path=tap_log)
                 recv_p = w.spawn_in(w.ns_s, ["python3", rb.PROBE_PY, "--config", recv_cfg])
                 time.sleep(0.20)
@@ -371,7 +396,7 @@ def main():
 
                 send_p = w.spawn_in(w.ns_g, [
                     "python3", "-c", TRACE_SEND_CODE,
-                    SCRIPT_DIR, target, trace_json, send_json, str(args.duration),
+                    SCRIPT_DIR, target, trace_json, send_json, str(args.duration), t0_file,
                 ])
                 deadline = time.monotonic() + args.duration + 30.0
                 while send_p.poll() is None:
@@ -386,6 +411,25 @@ def main():
                     raise RuntimeError(f"TRACE_SEND failed rc={send_p.returncode}")
                 send_p = None
                 time.sleep(args.drain_s)
+
+                if c["kind"] == "staywire":
+                    qcode = (
+                        "import json,socket,sys;"
+                        "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
+                        "s.settimeout(0.5);"
+                        "s.sendto(b'STATS',('127.0.0.1',int(sys.argv[1])));"
+                        "print(s.recvfrom(4096)[0].decode('utf-8'))"
+                    )
+                    for ns, sp, dst_d in ((w.ns_g, cli_stats_port, "cli"), (w.ns_s, srv_stats_port, "srv")):
+                        res = rb.ns_sh(ns, ["python3", "-c", qcode, str(sp)], check=False)
+                        if res.returncode == 0 and res.stdout.strip():
+                            try:
+                                if dst_d == "cli":
+                                    sw_cli_stats = json.loads(res.stdout.strip())
+                                else:
+                                    sw_srv_stats = json.loads(res.stdout.strip())
+                            except ValueError:
+                                pass
 
                 wall1 = time.monotonic()
                 cpu_s1 = rb.read_proc_cpu_ticks(tun_s.pid) if tun_s else 0
@@ -471,6 +515,18 @@ def main():
                 "rev_kbps": round(rev_kbps, 3),
                 "cpu_pct": round(cpu_pct, 2),
                 "tap_stats": tap_stats,
+                "cli_stats": sw_cli_stats,
+                "srv_stats": sw_srv_stats,
+                "avg_rep_span": round(
+                    sw_srv_stats["dec_sum_rep_span"] / sw_srv_stats["dec_rep_span_samples"], 3
+                ) if sw_srv_stats.get("dec_rep_span_samples") else 0.0,
+                "max_rep_span": int(sw_srv_stats.get("dec_max_rep_span", 0)),
+                "avg_active_cols": round(
+                    sw_srv_stats["dec_sum_row_cols"] / sw_srv_stats["dec_row_col_samples"], 3
+                ) if sw_srv_stats.get("dec_row_col_samples") else 0.0,
+                "max_active_cols": int(sw_srv_stats.get("dec_max_active_cols", 0)),
+                "enc_sack_excluded": int(sw_cli_stats.get("enc_sack_excluded", 0)),
+                "prefade_triggers": int(sw_cli_stats.get("prefade_triggers", 0)),
             }
             results.append(row)
             print(json.dumps(row), file=sys.stderr, flush=True)

@@ -2,13 +2,16 @@
 
 `staywire` is a small, dependency-free C11 UDP loss-recovery tunnel for latency-sensitive traffic (such as WireGuard links over lossy Wi-Fi or mobile networks). It uses deterministic Cauchy / Tetrys-2009 sliding-window forward error correction (SW-FEC) over `GF(2^8)` with zero external library dependencies.
 
+> **v0.3.0 lockstep requirement:** `v0.3.0` bumps `SWFEC_PROTO_VER` from `2` to `3` (`256 B -> 320 B` Tier-0 bucket boundary and `60 B` SACK/pre-fade beacons). Both client and server must run `v0.3.0`; `v0.2.0` peers fail closed on authentication/version mismatch.
+
 ## Design Summary
 
 - **Deterministic Cauchy SW-FEC (`GF(2^8)`):** Systematic sliding-window encoding with disjoint Cauchy node sets (`x_i in [128..255]`, `y_j in [0..127]`) and Gauss-Jordan row-reduced elimination on the receiver. End-to-end coding only (no intermediate recoding).
-- **Bimodal coding windows:** Small packets (`<= 256 B`) and Large packets (`257-1376 B`) use independent coding windows and compact slot rings (`260 B` vs `1380 B`). Payloads above `1376 B` (up to `1500 B`) pass through as authenticated `PKT_PASSTHROUGH` frames without fragmentation.
-- **Repair pacing:** Source packets transmit immediately (`0 ms` delay). Only repair symbols enter the non-blocking pacing queue (`--repair-delay-ms`, default `7` ms literal).
-- **OWD standing-queue congestion gating:** 10 Hz feedback beacons carry compact per-bucket loss/gap state and a clock-drift-safe 90 s rolling-minimum one-way delay (OWD) delta. A 400 ms minimum-OWD guard caps redundancy at `2:1` during sustained queue buildup while ignoring transient jitter spikes.
-- **Wire authentication:** 24 B header (`4 B` random salt + `12 B` masked header + `8 B` full-packet `SipHash-2-4` MAC) using separate directional masking and MAC subkeys derived from a 32-byte PSK (blocking cross-direction reflection). Any packet failing constant-time authentication is silently dropped (no unauthenticated passthrough).
+- **2-tier size-stratified UEP (`<= 320 B` vs `> 320 B`, TDCommons #14146):** Tier 0 (`<= 320 B` interactive/control/handshakes, `324 B` slot) and Tier 1 (`321-1376 B` bulk, `1380 B` slot) use independent coding windows. Tier 0 escalates faster, uses a shorter repair stagger (`5 ms` under `--repair-delay-ms 7`), and is exempt from the standing-queue `2:1` clamp while Tier 1 remains clamped at `<= 2:1` per RFC 9265. Payloads above `1376 B` (up to `1500 B`) pass through as authenticated `PKT_PASSTHROUGH` frames without fragmentation.
+- **64-bit receiver SACK prefix pruning (RFC 9407):** `60 B` feedback beacons (`112 B` IPv4+UDP, `10 Hz` periodic and `<= 40 Hz` gap-triggered bursts, `<= 25 kbps` reverse budget) carry per-bucket `(sack_base, uint64_t sack_mask)` snapshots. Keeping the `24 B` `PKT_REPAIR` header intact, encoders perform wrap-safe contiguous left-edge pruning over confirmed source ESIs (`enc_sack_excluded`), cutting repair equation span (`avg_rep_span`) from `W=8` down to `~2.0-4.1` on DST and `35 pps` workloads without risking omitted interior holes or exceeding `1414 B` IPv4+UDP for `1360 B` WireGuard packets.
+- **Repair pacing and Linux `SO_TXTIME` (`sch_fq`):** Source packets transmit immediately (`0 ms` delay). Only repair symbols are staggered (`--repair-delay-ms`, default `7` ms; Tier 0 uses `5 ms` when `>= 7`). On Linux, optional `--txtime-fq` offloads repair pacing to the kernel `sch_fq` qdisc (`CLOCK_MONOTONIC`, `SOF_TXTIME_DEADLINE_MODE=0`, `>= 300 us` lead delta) batched via `sendmmsg`. `staywire` verifies the egress root qdisc is literally `fq` via rtnetlink and falls back cleanly to the userspace pacing queue on non-`fq` qdiscs (`fq_codel`, `noqueue`, `netem`, `cake`) or `ENOSYS`. `sch_fq` is used instead of `sch_etf` because `etf` requires `CLOCK_TAI`, drops non-`SO_TXTIME` packets by default, and disables staggered pacing in deadline mode. For multi-peer servers sharing one socket, raise `flow_limit` (for example `tc qdisc replace dev eth0 root fq flow_limit 1024`).
+- **OWD/IAT pre-fade precursor and standing-queue gating (RFC 9265):** 10 Hz feedback beacons carry a clock-drift-safe 90 s rolling-minimum OWD delta and a contiguous zero-loss Tier-0 inter-arrival spike ratio. A brief `280 ms` `2:1` pre-arm triggers only on sharp transient jitter/stall while `standing_q_ms < 8.0 ms` (suppressed during congestion `>= 14.0 ms`, monotonic ramps, steady reordering, and calm burst pauses). Under pure congestion with zero active loss, redundancy decays in `1000 ms` instead of pinning `2:1` for `8000 ms`.
+- **Wire authentication and Windows timer precision:** 24 B header (`4 B` random salt + `12 B` masked header + `8 B` full-packet `SipHash-2-4` MAC) using separate `c2s`/`s2c` directional keys derived from a 32-byte PSK, `32`-slot decoder and `256`-slot server retired-SID rings (`swfec_sid_ring_t`), `256`-slot repair dedup, fail-closed CSPRNG, and encoder session-epoch resets. On Windows, `winmm.dll` (`timeBeginPeriod(1)`) and `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` are loaded dynamically so `select()` pacing stays 1 ms accurate while static imports remain strictly `ws2_32.lib` and `bcrypt.lib`.
 
 ## Build and Test
 
@@ -72,10 +75,11 @@ On Windows, pass `--listen <lan_ip>:51830` (and point WireGuard `Endpoint` at `<
 | `--upstream <ip:port>` | server opt. | Local upstream UDP target |
 | `--psk-hex <64-hex>` | - | 32-byte PSK as 64 hex chars (or use `--psk-file`) |
 | `--psk-file <path>` | - | Path to 32-byte raw or 64-hex-char PSK file |
-| `--repair-delay-ms <0..50>` | `7` | Literal repair packet stagger in ms (all modes) |
+| `--repair-delay-ms <0..50>` | `7` | Repair stagger in ms (Tier 0 `<= 320 B` uses `5 ms` when `>= 7`; Tier 1 uses literal delay) |
 | `--window <1..64>` | `8` | Sliding coding window size |
 | `--expiry-ms <ms>` | `80` | Per-row decoder expiry timeout in ms |
-| `--beacon-hz <0..1000>` | `10` | OWD feedback beacon rate (`0` disables) |
+| `--beacon-hz <0..1000>` | `10` | OWD/SACK feedback beacon rate (`0` disables; gap triggers capped at `<= 40 Hz`) |
+| `--txtime-fq` | off | Linux `SO_TXTIME` pacing on `sch_fq` (`CLOCK_MONOTONIC`; auto-fallback on non-`fq`) |
 | `--stats-bind <ip:port>` | disabled | Optional read-only loopback `127.0.0.0/8` UDP JSON stats (`STATS`) |
 | `--ready-stdout` | off | Print one JSON readiness line to stdout after bind |
 
@@ -152,6 +156,21 @@ sudo python3 bench/replay_trace.py \
   --staywire-bin ./build/staywire \
   --speederv2-bin /path/to/speederv2
 ```
+
+## v0.3.0 Results (20-Seed Holdout, 60 s Wi-Fi Trace, Mixed UEP, and `sch_fq` Pacing)
+
+- **Deterministic simulation test (`src/test_swfec.c`):** Passes under GCC `-std=c11 -O2 -Wall -Wextra -Werror`, ASan + UBSan + LSan (`0` errors, `0` leaks), and Windows MSVC `/W4 /WX` (`WS2_32.dll`, `bcrypt.dll`, `KERNEL32.dll` only, `test_windows_live.py` `100/100` with `auth_errors=0` and `malformed=0`). SACK prefix pruning reduces `avg_rep_span` to `1.98` vs `W=8` (`4.04x` shrinkage), with `0` corrupted payloads, byte-identical fast-path vs reference RREF differential fuzz across `2000` trials, and an encoder retention guard asserting `enc_max_age_ms == 150 ms` (`120 ms` retained, `160 ms` evicted).
+- **20-seed holdout (`7001..7020`, `staywire_adaptive` v0.3.0 vs v0.2.0 `135.27`, single clean run):**
+
+| Run | J | Avg Ovh | Avg Loss | R1 Ovh / Loss / pf | R2 Ovh / p99 | R3 Ovh / Loss | R4 Loss / Burst / e99 | R5 p99 / Rev | Corrupt / Frags |
+|---|---:|---:|---:|---|---|---|---|---|---:|
+| `v0.2.0` (`fairness_7001`) | 135.27 | 94.35% | 0.31% | 27.12% / 0.00% / - | 110.01% / 96.09 ms | 81.11% / 0.16% | 0.94% / 3.0 / 176.2 ms | 71.52 ms / 13.27 kbps | 0 / 0 |
+| `v0.3.0` (`v030_adaptive_final`) | 125.02 | 91.18% | 0.29% | 26.63% / 0.00% / 0 | 96.63% / 79.08 ms | 78.80% / 0.12% | 0.76% / 3.0 / 156.2 ms | 63.48 ms / 18.87 kbps | 0 / 0 |
+
+  `v0.3.0` beat `v0.2.0` in all 5 holdout regimes (`-10.25` composite `J`, `-3.17 pp` average wire overhead, `-0.02 pp` average loss, `1.04%` overall `late+lost>50ms`, `0` false pre-fade triggers in `R1`), with `rev_kbps_max=18.87 kbps` (`<= 25 kbps`). On a disjoint unseen `R4_storm` batch (`8001..8005`), `staywire_adaptive` held `loss=1.44%` (`ovh=130.74%`, `rev=11.76 kbps`, `0` corrupt, `0` frags).
+- **Real 60 s Wi-Fi trace (`v0.3.0` `staywire_adaptive`, [`bench/results/v030_wifi60_final.json`](bench/results/v030_wifi60_final.json)):** `loss=0.24%` (`5` lost vs `81` `raw_udp`, `max_burst=1` vs `2` in `v0.2.0`), `ovh=91.06%` (down `-1.39 pp` vs `v0.2.0` `92.45%`), `p99=106.34 ms` (vs `107.55 ms`), `eff_p99=111.81 ms` (vs `113.37 ms`), `p999=173.59 ms` (vs `180.51 ms`), `late+lost>50ms=4.40%` (vs `4.64%`), `avg_rep_span=4.15` (`1.93x` vs `W=8`, `enc_sack_excluded=1218`), `dec_max_active_cols=2`, `prefade_triggers=1`, `rev_kbps=9.40`, `0` corrupt, `0` frags.
+- **Mixed-size synthetic UEP trace (`bench/mixed_uep_sack_bench.py`, 20 s, [`bench/results/v030_mixed_final.json`](bench/results/v030_mixed_final.json)):** `staywire_adaptive_d7` achieved `ovh=57.46%` (vs `80.75%` `swfec_2_1`), `0.00%` Tier-0 loss overall (`0/1200` vs `24/1200` `raw_udp` and `6/1200` `swfec_2_1`), `0.00%` Tier-0 loss under congestion (`0/300`), `0.995%` Tier-1 loss (`4/402`), `enc_sack_excluded=973`, `avg_active_cols=2.2`, `prefade_calm=0`, `0` corrupt.
+- **Live Linux `sch_fq` `--txtime-fq` proof (WSL2 `6.18.58.1`, `veth`/`netns`, `flow_limit 1024`):** Non-`fq` `fq_codel` logged a fallback warning with `txtime_fq_active=0`. On `fq` (`txtime_fq_active=1`), captured wire spacing showed `5.03 ms` median (`4.88-5.17 ms`) for Tier-0 `<= 320 B` repairs and `7.04 ms` median (`6.94-7.18 ms`) for Tier-1 `> 320 B` repairs, `20` packets kernel-throttled, `dropped=0`, `latency=61.6 us`, and `5/5` raw non-`SO_TXTIME` UDP packets unobstructed.
 
 ## Scope, Trade-Offs, and Hard Ceilings
 
